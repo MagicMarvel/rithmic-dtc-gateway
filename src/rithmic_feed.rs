@@ -67,12 +67,95 @@ impl fmt::Display for FeedError {
 
 impl Error for FeedError {}
 
+#[derive(Clone, Default)]
+struct CatalogCache {
+    catalog: Arc<Mutex<Option<Vec<MarketInstrument>>>>,
+    resolved: Arc<Mutex<HashMap<(String, String), MarketInstrument>>>,
+}
+
+impl CatalogCache {
+    fn key(symbol: &str, exchange: &str) -> (String, String) {
+        (
+            symbol.trim().to_ascii_uppercase(),
+            exchange.trim().to_ascii_uppercase(),
+        )
+    }
+
+    fn catalog(&self) -> Option<Vec<MarketInstrument>> {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn store_catalog(&self, catalog: Vec<MarketInstrument>) {
+        {
+            let mut resolved = self
+                .resolved
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for item in &catalog {
+                if !item.symbol.is_empty() && !item.exchange.is_empty() {
+                    resolved.insert(Self::key(&item.symbol, &item.exchange), item.clone());
+                }
+            }
+        }
+        *self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(catalog);
+    }
+
+    fn get_instrument(&self, symbol: &str, exchange: &str) -> Option<MarketInstrument> {
+        let key = Self::key(symbol, exchange);
+        if key.0.is_empty() || key.1.is_empty() {
+            return None;
+        }
+        self.resolved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    fn insert_instrument(
+        &self,
+        requested_symbol: &str,
+        requested_exchange: &str,
+        instrument: &MarketInstrument,
+    ) {
+        let mut resolved = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let canonical = Self::key(&instrument.symbol, &instrument.exchange);
+        if !canonical.0.is_empty() && !canonical.1.is_empty() {
+            resolved.insert(canonical, instrument.clone());
+        }
+        let requested = Self::key(requested_symbol, requested_exchange);
+        if !requested.0.is_empty() && !requested.1.is_empty() {
+            resolved.insert(requested, instrument.clone());
+        }
+    }
+
+    fn clear(&self) {
+        *self
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.resolved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct RithmicFeed {
     connection: SharedConnection,
     initial_plant: Arc<Mutex<Option<RithmicTickerPlant>>>,
     client_active: Arc<AtomicBool>,
-    catalog_cache: Arc<Mutex<Option<Vec<MarketInstrument>>>>,
+    catalog_cache: CatalogCache,
 }
 
 impl RithmicFeed {
@@ -120,7 +203,7 @@ impl RithmicFeed {
             connection,
             initial_plant: Arc::new(Mutex::new(initial_plant)),
             client_active: Arc::new(AtomicBool::new(false)),
-            catalog_cache: Arc::new(Mutex::new(None)),
+            catalog_cache: CatalogCache::default(),
         }
     }
 
@@ -131,7 +214,7 @@ impl RithmicFeed {
             self.connection.clone(),
             Arc::clone(&self.initial_plant),
             Arc::clone(&self.client_active),
-            Arc::clone(&self.catalog_cache),
+            self.catalog_cache.clone(),
             commands_rx,
             events_tx,
         ));
@@ -209,7 +292,7 @@ async fn run_market_supervisor(
     connection: SharedConnection,
     initial_plant: Arc<Mutex<Option<RithmicTickerPlant>>>,
     client_active: Arc<AtomicBool>,
-    catalog_cache: Arc<Mutex<Option<Vec<MarketInstrument>>>>,
+    catalog_cache: CatalogCache,
     mut commands: mpsc::Receiver<MarketCommand>,
     events: mpsc::Sender<MarketEvent>,
 ) {
@@ -324,9 +407,7 @@ async fn run_market_supervisor(
                     .await;
                 let _ = handle.disconnect().await;
                 let _ = current_plant.await_shutdown().await;
-                *catalog_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                catalog_cache.clear();
                 reconnecting = true;
                 backoff = Duration::from_millis(500);
             }
@@ -378,7 +459,7 @@ enum SubscribeAck {
 async fn run_connected_session(
     handle: Arc<RithmicTickerPlantHandle>,
     user: &str,
-    catalog_cache: &Arc<Mutex<Option<Vec<MarketInstrument>>>>,
+    catalog_cache: &CatalogCache,
     commands: &mut mpsc::Receiver<MarketCommand>,
     events: &mpsc::Sender<MarketEvent>,
     subscriptions: &mut HashMap<u32, (String, String)>,
@@ -432,17 +513,10 @@ async fn run_connected_session(
                         preferred_underlying,
                         response,
                     } => {
-                        let cached = catalog_cache
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .clone();
-                        let result = match cached {
+                        let result = match catalog_cache.catalog() {
                             Some(catalog) => Ok(catalog),
-                            None => load_catalog(&handle, &preferred_underlying).await.map(|catalog| {
-                                *catalog_cache
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                    Some(catalog.clone());
+                            None => load_catalog(&handle, catalog_cache, &preferred_underlying).await.map(|catalog| {
+                                catalog_cache.store_catalog(catalog.clone());
                                 catalog
                             }),
                         };
@@ -458,11 +532,11 @@ async fn run_connected_session(
                         response,
                     } => {
                         let _ = response.send(
-                            search_catalog(&handle, user, &search_text, &exchange, search_type).await,
+                            search_catalog(&handle, catalog_cache, user, &search_text, &exchange, search_type).await,
                         );
                     }
                     MarketCommand::EnumerateCatalog { exchange, underlying, roots_only, response } => {
-                        let _ = response.send(enumerate_catalog(&handle, user, &exchange, &underlying, roots_only).await);
+                        let _ = response.send(enumerate_catalog(&handle, catalog_cache, user, &exchange, &underlying, roots_only).await);
                     }
                     MarketCommand::ResolveCatalogInstrument {
                         symbol,
@@ -470,7 +544,7 @@ async fn run_connected_session(
                         response,
                     } => {
                         let _ = response.send(
-                            resolve_catalog_instrument(&handle, &symbol, &exchange).await,
+                            resolve_cached_instrument(&handle, catalog_cache, &symbol, &exchange).await,
                         );
                     }
                     MarketCommand::Subscribe { symbol_id, symbol, exchange, response } => {
@@ -680,6 +754,7 @@ async fn list_catalog_exchanges(
 
 async fn load_catalog(
     handle: &RithmicTickerPlantHandle,
+    catalog_cache: &CatalogCache,
     preferred_underlying: &str,
 ) -> Result<Vec<MarketInstrument>, String> {
     let responses = handle
@@ -738,7 +813,7 @@ async fn load_catalog(
         if symbol.is_empty() || trading_exchange.is_empty() {
             continue;
         }
-        if let Ok(instrument) = resolve_catalog_instrument(handle, &symbol, &trading_exchange).await
+        if let Ok(instrument) = resolve_cached_instrument(handle, catalog_cache, &symbol, &trading_exchange).await
         {
             instruments.push(instrument);
         }
@@ -772,6 +847,7 @@ fn catalog_product_priority(product: &str, preferred_underlying: &str) -> usize 
 
 async fn search_catalog(
     handle: &RithmicTickerPlantHandle,
+    catalog_cache: &CatalogCache,
     user: &str,
     search_text: &str,
     exchange: &str,
@@ -780,7 +856,7 @@ async fn search_catalog(
     // Upstream search has no Description selector. Enumerate when searching
     // descriptions (or both fields), then let DTC apply its exact filter.
     if search_type != 1 {
-        return enumerate_catalog(handle, user, exchange, "", false).await;
+        return enumerate_catalog(handle, catalog_cache, user, exchange, "", false).await;
     }
     let responses = handle
         .search_symbols(
@@ -810,13 +886,14 @@ async fn search_catalog(
 
     let mut instruments = Vec::with_capacity(keys.len());
     for (symbol, exchange) in keys {
-        instruments.push(resolve_catalog_instrument(handle, &symbol, &exchange).await?);
+        instruments.push(resolve_cached_instrument(handle, catalog_cache, &symbol, &exchange).await?);
     }
     Ok(instruments)
 }
 
 async fn enumerate_catalog(
     handle: &RithmicTickerPlantHandle,
+    catalog_cache: &CatalogCache,
     user: &str,
     exchange: &str,
     underlying: &str,
@@ -893,7 +970,7 @@ async fn enumerate_catalog(
                     let exchange = item.exchange.unwrap_or_else(|| exchange.clone());
                     if keys.insert((symbol.clone(), exchange.clone())) {
                         instruments
-                            .push(resolve_catalog_instrument(handle, &symbol, &exchange).await?);
+                            .push(resolve_cached_instrument(handle, catalog_cache, &symbol, &exchange).await?);
                     }
                 }
             }
@@ -907,6 +984,20 @@ async fn enumerate_catalog(
         ))
     });
     Ok(instruments)
+}
+
+async fn resolve_cached_instrument(
+    handle: &RithmicTickerPlantHandle,
+    catalog_cache: &CatalogCache,
+    symbol: &str,
+    exchange: &str,
+) -> Result<MarketInstrument, String> {
+    if let Some(cached) = catalog_cache.get_instrument(symbol, exchange) {
+        return Ok(cached);
+    }
+    let instrument = resolve_catalog_instrument(handle, symbol, exchange).await?;
+    catalog_cache.insert_instrument(symbol, exchange, &instrument);
+    Ok(instrument)
 }
 
 async fn resolve_catalog_instrument(
@@ -1776,5 +1867,35 @@ mod tests {
             &RithmicMessage::HeartbeatTimeout,
             Some(&RithmicError::HeartbeatTimeout)
         ));
+    }
+
+    #[test]
+    fn catalog_cache_reuses_resolved_instruments_across_requests() {
+        let cache = CatalogCache::default();
+        assert!(cache.get_instrument("ESZ6", "CME").is_none());
+
+        let mut info = InstrumentInfo::default();
+        info.symbol = "ESZ6".into();
+        info.exchange = "CME".into();
+        info.tick_size = Some(0.25);
+        let instrument = instrument_from_rithmic(info).unwrap();
+        cache.insert_instrument("esz6", "cme", &instrument);
+
+        assert_eq!(
+            cache.get_instrument("ESZ6", "CME").unwrap().min_price_increment,
+            0.25
+        );
+
+        let mut root = instrument.clone();
+        root.symbol.clear();
+        root.underlying_symbol = "NQ".into();
+        let mut nq = instrument;
+        nq.symbol = "NQZ6".into();
+        cache.store_catalog(vec![root, nq]);
+        assert_eq!(
+            cache.get_instrument("nqz6", "cme").unwrap().symbol,
+            "NQZ6"
+        );
+        assert!(cache.get_instrument("", "CME").is_none());
     }
 }
