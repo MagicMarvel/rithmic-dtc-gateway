@@ -66,14 +66,25 @@ pub const CANCEL_REPLACE_ORDER: u16 = 204;
 pub const OPEN_ORDERS_REQUEST: u16 = 300;
 pub const ORDER_UPDATE: u16 = 301;
 pub const OPEN_ORDERS_REJECT: u16 = 302;
+const HISTORICAL_ORDER_FILLS_REQUEST: u16 = 303;
+const HISTORICAL_ORDER_FILL_RESPONSE: u16 = 304;
 pub const CURRENT_POSITIONS_REQUEST: u16 = 305;
 pub const POSITION_UPDATE: u16 = 306;
 pub const CURRENT_POSITIONS_REJECT: u16 = 307;
+const HISTORICAL_ORDER_FILLS_REJECT: u16 = 308;
 pub const TRADE_ACCOUNTS_REQUEST: u16 = 400;
 pub const TRADE_ACCOUNT_RESPONSE: u16 = 401;
 pub const ACCOUNT_BALANCE_UPDATE: u16 = 600;
 pub const ACCOUNT_BALANCE_REQUEST: u16 = 601;
 pub const ACCOUNT_BALANCE_REJECT: u16 = 602;
+
+// Accelerando position-management extension, negotiated through LogonResponse.Integer_1.
+const POSITION_ACTION_VERSION: i32 = 0x4143_5002;
+const MARKET_EXIT_CAPABILITY: i32 = 0x10;
+const PROTECT_POSITION: u16 = 11001;
+const EXIT_POSITION: u16 = 11002;
+const POSITION_ACTION_RESULT: u16 = 11003;
+const TRIGGER_SOFTWARE_EXIT: u16 = 11004;
 
 const ENCODING_MESSAGE_SIZE: usize = 16;
 const MIN_LOGON_REQUEST_SIZE: usize = 148;
@@ -128,6 +139,7 @@ pub use crate::market_gateway::{
     TradingDataClient, TradingEvent, TradingOrder, TradingPosition,
 };
 pub(crate) use crate::market_gateway::{MarketCommand, TradingCommand};
+use crate::market_gateway::{PositionAction, ProtectPosition, TradingFill};
 
 #[derive(Debug)]
 pub enum SessionError {
@@ -975,6 +987,10 @@ fn encode_order_update(
     put_fixed_string(&mut message[392..424], &order.account_id);
     put_fixed_string(&mut message[424..520], &order.info_text);
     message[520] = u8::from(no_orders);
+    if matches!((order.client_order_id.get(..3), order.order_type),
+        (Some("ATP" | "STP"), 2) | (Some("ASL" | "SSL"), 3)) {
+        put_i32(&mut message, 588, 2); // TRADE_CLOSE for Accelerando's broker OCO legs.
+    }
     message
 }
 
@@ -1251,6 +1267,7 @@ fn decode_frame(message_type: u16, mut bytes: Vec<u8>) -> Result<Frame, SessionE
         CANCEL_REPLACE_ORDER => Some((98, CANCEL_REPLACE_ORDER_SIZE)),
         CANCEL_ORDER => Some((68, CANCEL_ORDER_SIZE)),
         OPEN_ORDERS_REQUEST => Some((44, OPEN_ORDERS_REQUEST_SIZE)),
+        HISTORICAL_ORDER_FILLS_REQUEST => Some((44, 88)),
         CURRENT_POSITIONS_REQUEST => Some((8, CURRENT_POSITIONS_REQUEST_SIZE)),
         ACCOUNT_BALANCE_REQUEST => Some((8, ACCOUNT_BALANCE_REQUEST_SIZE)),
         SYMBOLS_FOR_EXCHANGE_REQUEST => Some((28, SYMBOLS_FOR_EXCHANGE_REQUEST_SIZE)),
@@ -1289,6 +1306,7 @@ fn decode_frame(message_type: u16, mut bytes: Vec<u8>) -> Result<Frame, SessionE
             ],
             CANCEL_ORDER => &[(68, 32)],
             OPEN_ORDERS_REQUEST => &[(44, 32)],
+            HISTORICAL_ORDER_FILLS_REQUEST => &[(44, 32), (80, 8)],
             CURRENT_POSITIONS_REQUEST | ACCOUNT_BALANCE_REQUEST => &[(8, 32)],
             SYMBOLS_FOR_EXCHANGE_REQUEST => &[(28, 4), (32, 64)],
             _ => &[],
@@ -1360,6 +1378,10 @@ fn logon_response(
     put_i32(&mut message, 4, CURRENT_VERSION);
     put_i32(&mut message, 8, 1); // LOGON_SUCCESS
     put_fixed_string(&mut message[12..108], LOGON_RESULT_TEXT);
+    if trading_supported {
+        let exits = if crate::trading_feed::market_exits_enabled() { MARKET_EXIT_CAPABILITY } else { 0 };
+        put_i32(&mut message, 172, POSITION_ACTION_VERSION | exits);
+    }
     put_fixed_string(&mut message[176..236], "rithmic-dtc-bridge");
     put_fixed_string(&mut message[240..244], "-");
 
@@ -1395,9 +1417,13 @@ fn is_trading_message(message_type: u16) -> bool {
     matches!(
         message_type,
         SUBMIT_NEW_SINGLE_ORDER
+            | PROTECT_POSITION
+            | EXIT_POSITION
+            | TRIGGER_SOFTWARE_EXIT
             | CANCEL_ORDER
             | CANCEL_REPLACE_ORDER
             | OPEN_ORDERS_REQUEST
+            | HISTORICAL_ORDER_FILLS_REQUEST
             | CURRENT_POSITIONS_REQUEST
             | TRADE_ACCOUNTS_REQUEST
             | ACCOUNT_BALANCE_REQUEST
@@ -1411,6 +1437,26 @@ async fn handle_trading_request(
     catalog: Option<&mpsc::Sender<MarketCommand>>,
     commands: Option<&mpsc::Sender<TradingCommand>>,
 ) -> Result<Vec<Vec<u8>>, SessionError> {
+    if matches!(message_type, PROTECT_POSITION | EXIT_POSITION | TRIGGER_SOFTWARE_EXIT) {
+        let size = if message_type == TRIGGER_SOFTWARE_EXIT { 212 } else { 180 };
+        require_size(bytes, size, "Accelerando position action")?;
+        let result = match commands {
+            Some(commands) => position_action(message_type, bytes, instrument, catalog, commands).await,
+            None => Err("Paper trading service is disabled".into()),
+        };
+        let mut reply = vec![0_u8; 144];
+        put_u16(&mut reply, 0, 144);
+        put_u16(&mut reply, 2, POSITION_ACTION_RESULT);
+        reply[4..12].copy_from_slice(&bytes[124..132]);
+        reply[12] = u8::from(result.is_ok());
+        let notice = match result {
+            Ok(()) if message_type == PROTECT_POSITION => "Protection submitted to Rithmic".into(),
+            Ok(()) => "Exit submitted to Rithmic".into(),
+            Err(error) => error,
+        };
+        put_fixed_string(&mut reply[16..144], &notice);
+        return Ok(vec![reply]);
+    }
     let Some(commands) = commands else {
         let reason = "Paper trading service is disabled";
         if message_type == TRADE_ACCOUNTS_REQUEST {
@@ -1526,6 +1572,39 @@ async fn handle_trading_request(
                 Err(error) => Ok(vec![trading_reject(OPEN_ORDERS_REJECT, request_id, &error)]),
             }
         }
+        HISTORICAL_ORDER_FILLS_REQUEST => {
+            require_size(bytes, 88, "HISTORICAL_ORDER_FILLS_REQUEST")?;
+            let id = read_i32(bytes, 4);
+            let order = read_fixed_string(&bytes[8..40])?;
+            let account = read_fixed_string(&bytes[44..76])?;
+            let days = read_i32(bytes, 40);
+            let now = now_microseconds() / 1_000_000;
+            let requested_start = read_i64(bytes, 80);
+            let start = if requested_start > 0 {
+                requested_start
+            } else {
+                now - i64::from(days.clamp(1, 30)) * 86_400
+            };
+            if account.is_empty() || (requested_start == 0 && days <= 0) || !(1..now).contains(&start) {
+                return Ok(vec![trading_reject(HISTORICAL_ORDER_FILLS_REJECT, id, "Request a trading account and a valid fill history range")]);
+            }
+            let (reply, result) = oneshot::channel();
+            commands.send(TradingCommand::FillHistory(account.clone(), start, reply))
+                .await.map_err(|_| trading_stopped())?;
+            match result.await.map_err(|_| trading_stopped())? {
+                Ok(mut fills) => {
+                    fills.retain(|fill| fill.account == account && (order.is_empty() || fill.order_id == order));
+                    if fills.is_empty() {
+                        return Ok(vec![historical_fill_response(id, 0, 1, None)]);
+                    }
+                    let count = fills.len();
+                    Ok(fills.iter().enumerate().map(|(index, fill)| {
+                        historical_fill_response(id, index, count, Some(fill))
+                    }).collect())
+                }
+                Err(error) => Ok(vec![trading_reject(HISTORICAL_ORDER_FILLS_REJECT, id, &error)]),
+            }
+        }
         CURRENT_POSITIONS_REQUEST => {
             require_size(
                 bytes,
@@ -1576,20 +1655,42 @@ async fn handle_trading_request(
             let requested_account = read_fixed_string(&bytes[8..40])?;
             let (tx, rx) = oneshot::channel();
             commands
-                .send(TradingCommand::Balance(tx))
+                .send(TradingCommand::Balances(tx))
                 .await
                 .map_err(|_| trading_stopped())?;
             match rx.await.map_err(|_| trading_stopped())? {
-                Ok(balance)
-                    if requested_account.is_empty() || requested_account == balance.account_id =>
-                {
-                    Ok(vec![account_balance_update(request_id, &balance, false)])
+                Ok(balances) if requested_account.is_empty() => {
+                    if balances.is_empty() {
+                        Ok(vec![trading_reject(
+                            ACCOUNT_BALANCE_REJECT,
+                            request_id,
+                            "No trade accounts available",
+                        )])
+                    } else {
+                        let count = balances.len();
+                        Ok(balances
+                            .iter()
+                            .enumerate()
+                            .map(|(index, balance)| {
+                                let mut frame = account_balance_update(request_id, balance, false);
+                                put_i32(&mut frame, 80, count as i32);
+                                put_i32(&mut frame, 84, index as i32 + 1);
+                                frame
+                            })
+                            .collect())
+                    }
                 }
-                Ok(_) => Ok(vec![trading_reject(
-                    ACCOUNT_BALANCE_REJECT,
-                    request_id,
-                    "Unknown Paper trade account",
-                )]),
+                Ok(balances) => match balances
+                    .into_iter()
+                    .find(|balance| balance.account_id == requested_account)
+                {
+                    Some(balance) => Ok(vec![account_balance_update(request_id, &balance, false)]),
+                    None => Ok(vec![trading_reject(
+                        ACCOUNT_BALANCE_REJECT,
+                        request_id,
+                        "Unknown trade account",
+                    )]),
+                },
                 Err(error) => Ok(vec![trading_reject(
                     ACCOUNT_BALANCE_REJECT,
                     request_id,
@@ -1632,20 +1733,17 @@ async fn handle_trading_request(
                     )]);
                 }
             };
-            if !resolved.min_price_increment.is_finite()
-                || resolved.min_price_increment <= 0.0
-                || (resolved.min_price_increment - 0.25).abs() > f32::EPSILON
-                    && (resolved.min_price_increment - 0.1).abs() > f32::EPSILON
-            {
+            if !resolved.min_price_increment.is_finite() || resolved.min_price_increment <= 0.0 {
                 return Ok(vec![new_order_rejection(
                     &request,
-                    "Paper trading is limited to verified 0.25 (ES/NQ) or 0.1 (GC) tick contracts",
+                    "Contract tick size must be positive and finite",
                 )]);
             }
             // Sierra can send the combined display symbol (for example NQU6-CME) with
             // an empty Exchange. Always pass Rithmic the canonical pair from reference data.
             request.symbol = resolved.symbol;
             request.exchange = resolved.exchange;
+            request.tick_size = Some(f64::from(resolved.min_price_increment));
             let rejected_request = request.clone();
             let (tx, rx) = oneshot::channel();
             commands
@@ -1717,6 +1815,105 @@ async fn handle_trading_request(
     }
 }
 
+async fn position_action(
+    message_type: u16,
+    bytes: &[u8],
+    instrument: &Instrument,
+    catalog: Option<&mpsc::Sender<MarketCommand>>,
+    commands: &mpsc::Sender<TradingCommand>,
+) -> Result<(), String> {
+    let symbol = read_fixed_string(&bytes[4..68]).map_err(|error| error.to_string())?;
+    let exchange = read_fixed_string(&bytes[68..84]).map_err(|error| error.to_string())?;
+    let account = read_fixed_string(&bytes[84..116]).map_err(|error| error.to_string())?;
+    let client_id = read_fixed_string(&bytes[132..156]).map_err(|error| error.to_string())?;
+    let quantity = read_f64(bytes, 116);
+    if symbol.is_empty() || exchange.is_empty() || account.is_empty() || client_id.is_empty()
+        || !quantity.is_finite() || quantity == 0.0 {
+        return Err("Position action requires an account, contract and current position".into());
+    }
+    let resolved = if instrument.matches(&symbol, &exchange) {
+        instrument.clone()
+    } else if let Some(catalog) = catalog {
+        resolve_requested_instrument(instrument, catalog, &symbol, &exchange).await?
+    } else {
+        return Err("Rithmic catalog is unavailable".into());
+    };
+    let position = PositionAction {
+        account, client_id, quantity, symbol: resolved.symbol, exchange: resolved.exchange,
+    };
+    if message_type != PROTECT_POSITION {
+        let sibling = if message_type == TRIGGER_SOFTWARE_EXIT {
+            let id = read_fixed_string(&bytes[180..212]).map_err(|error| error.to_string())?;
+            if id.is_empty() { return Err("Missing broker protection order".into()); }
+            Some(id)
+        } else {
+            None
+        };
+        cancel_orders_for_exit(commands, &position, sibling.as_deref()).await?;
+    }
+    let (tx, rx) = oneshot::channel();
+    let command = if message_type == PROTECT_POSITION {
+        TradingCommand::Protect(ProtectPosition {
+            position,
+            take_profit: optional_protection_level(read_f64(bytes, 156)),
+            stop_loss: optional_protection_level(read_f64(bytes, 164)),
+            reference: read_f64(bytes, 172),
+            tick_size: f64::from(resolved.min_price_increment),
+        }, tx)
+    } else {
+        TradingCommand::Exit(position, tx)
+    };
+    commands.send(command).await.map_err(|_| "Rithmic trading worker stopped".to_owned())?;
+    rx.await.map_err(|_| "Rithmic trading worker stopped".to_owned())?
+}
+
+fn optional_protection_level(price: f64) -> Option<f64> {
+    (!price.is_nan()).then_some(price)
+}
+
+async fn cancel_orders_for_exit(
+    commands: &mpsc::Sender<TradingCommand>,
+    position: &PositionAction,
+    sibling: Option<&str>,
+) -> Result<(), String> {
+    let workflow = async {
+        let mut cancelled = std::collections::HashSet::new();
+        loop {
+            let (tx, rx) = oneshot::channel();
+            commands.send(TradingCommand::PrepareExit(position.clone(), tx)).await
+                .map_err(|_| "Rithmic trading worker stopped".to_owned())?;
+            let orders = rx.await.map_err(|_| "Rithmic trading worker stopped".to_owned())??;
+            if let Some(sibling) = sibling {
+                if orders.iter().any(|order| order.server_order_id != sibling
+                    || !matches!((order.client_order_id.get(..3), order.order_type),
+                        (Some("STP"), 2) | (Some("SSL"), 3)))
+                {
+                    return Err("Software protection found another working order; exit was not sent".into());
+                }
+                if orders.is_empty() && cancelled.is_empty() {
+                    return Err("The broker protection order is no longer working".into());
+                }
+            }
+            let Some(order) = orders.into_iter().next() else { return Ok(()); };
+            if !cancelled.insert(order.server_order_id.clone()) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            // Cancel one leg at a time so broker cancellation of its OCO sibling can be observed.
+            let (tx, rx) = oneshot::channel();
+            commands.send(TradingCommand::Cancel(CancelOrderRequest {
+                account_id: order.account_id,
+                server_order_id: order.server_order_id,
+                client_order_id: order.client_order_id,
+            }, tx)).await.map_err(|_| "Rithmic trading worker stopped".to_owned())?;
+            rx.await.map_err(|_| "Rithmic trading worker stopped".to_owned())??;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), workflow).await
+        .map_err(|_| "Working-order cancellation was not confirmed; position exit was not sent".to_owned())?
+}
+
 fn require_size(bytes: &[u8], expected: usize, name: &str) -> Result<(), SessionError> {
     if bytes.len() < expected {
         Err(SessionError::Protocol(format!(
@@ -1735,10 +1932,70 @@ fn trading_stopped() -> SessionError {
 fn rejection_type(message_type: u16) -> u16 {
     match message_type {
         OPEN_ORDERS_REQUEST => OPEN_ORDERS_REJECT,
+        HISTORICAL_ORDER_FILLS_REQUEST => HISTORICAL_ORDER_FILLS_REJECT,
         CURRENT_POSITIONS_REQUEST => CURRENT_POSITIONS_REJECT,
         ACCOUNT_BALANCE_REQUEST | TRADE_ACCOUNTS_REQUEST => ACCOUNT_BALANCE_REJECT,
         _ => ORDER_UPDATE,
     }
+}
+
+fn historical_fill_response(id: i32, index: usize, count: usize, fill: Option<&TradingFill>) -> Vec<u8> {
+    let mut message = vec![0_u8; 480];
+    put_u16(&mut message, 0, 480);
+    put_u16(&mut message, 2, HISTORICAL_ORDER_FILL_RESPONSE);
+    put_i32(&mut message, 4, id);
+    put_i32(&mut message, 8, count as i32);
+    put_i32(&mut message, 12, index as i32 + 1);
+    if let Some(fill) = fill {
+        put_fixed_string(&mut message[16..80], &fill.symbol);
+        put_fixed_string(&mut message[80..96], &fill.exchange);
+        put_fixed_string(&mut message[96..128], &fill.order_id);
+        put_i32(&mut message, 128, fill.side);
+        put_f64(&mut message, 136, fill.price);
+        put_i64(&mut message, 144, fill.datetime_us / 1_000_000);
+        put_f64(&mut message, 152, fill.quantity);
+        put_fixed_string(&mut message[160..224], &fill.execution_id);
+        put_fixed_string(&mut message[224..256], &fill.account);
+    } else {
+        message[260] = 1;
+    }
+    message
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fill_history_request_returns_only_requested_broker_account_and_order() {
+    let (commands, mut incoming) = mpsc::channel(1);
+    let worker = tokio::spawn(async move {
+        let Some(TradingCommand::FillHistory(account, start, reply)) = incoming.recv().await else {
+            panic!("expected a fill history request");
+        };
+        assert_eq!(account, "paper-test");
+        assert_eq!(start, 1_700_000_000);
+        let make = |order: &str| TradingFill {
+            account: account.clone(), symbol: "ESZ6".into(), exchange: "CME".into(), order_id: order.into(),
+            execution_id: format!("fill-{order}"), side: 1, price: 7034.0, quantity: 2.0,
+            datetime_us: 1_700_000_040_125_000,
+        };
+        let mut other_account = make("wanted");
+        other_account.account = "other-account".into();
+        reply.send(Ok(vec![make("older"), make("wanted"), other_account])).unwrap();
+    });
+    let mut request = vec![0_u8; 88];
+    put_i32(&mut request, 4, 123);
+    put_fixed_string(&mut request[8..40], "wanted");
+    put_fixed_string(&mut request[44..76], "paper-test");
+    put_i64(&mut request, 80, 1_700_000_000);
+    let replies = handle_trading_request(HISTORICAL_ORDER_FILLS_REQUEST, &request,
+        &Instrument::es("ESZ6", "CME").unwrap(), None, Some(&commands)).await.unwrap();
+    worker.await.unwrap();
+    assert_eq!(replies.len(), 1);
+    let reply = &replies[0];
+    assert_eq!(u16::from_le_bytes(reply[2..4].try_into().unwrap()), HISTORICAL_ORDER_FILL_RESPONSE);
+    assert_eq!((read_i32(reply, 4), read_i32(reply, 8), read_i32(reply, 12)), (123, 1, 1));
+    assert_eq!(read_fixed_string(&reply[96..128]).unwrap(), "wanted");
+    assert_eq!(read_fixed_string(&reply[160..224]).unwrap(), "fill-wanted");
+    assert_eq!(read_i64(reply, 144), 1_700_000_040);
 }
 
 fn parse_new_order(bytes: &[u8]) -> Result<NewOrderRequest, SessionError> {
@@ -1754,6 +2011,7 @@ fn parse_new_order(bytes: &[u8]) -> Result<NewOrderRequest, SessionError> {
         quantity: read_f64(bytes, 176),
         time_in_force: read_i32(bytes, 184),
         is_automated: bytes[200] != 0,
+        tick_size: None,
     })
 }
 
@@ -2077,15 +2335,19 @@ async fn handle_symbol_discovery_request(
             let underlying = read_fixed_string(&bytes[8..40])?;
             let exchange = read_fixed_string(&bytes[40..56])?;
             let security_type = read_i32(bytes, 56);
+            let front_month_only = bytes.get(60).copied() == Some(1);
             if !futures_type_matches(security_type) {
                 return Ok(vec![empty_security_definition_response(request_id)]);
             }
-            Ok(
-                match catalog_enumerate(catalog, instrument, &exchange, &underlying, false).await {
-                    Ok(items) => security_definition_responses(request_id, &items),
-                    Err(error) => vec![security_definition_reject(request_id, &error)],
-                },
-            )
+            let result = if front_month_only {
+                catalog_front_month(catalog, instrument, &exchange, &underlying).await
+            } else {
+                catalog_enumerate(catalog, instrument, &exchange, &underlying, false).await
+            };
+            Ok(match result {
+                Ok(items) => security_definition_responses(request_id, &items),
+                Err(error) => vec![security_definition_reject(request_id, &error)],
+            })
         }
         SECURITY_DEFINITION_FOR_SYMBOL_REQUEST => {
             require_size(
@@ -2398,6 +2660,38 @@ async fn catalog_enumerate(
             exchange: exchange.to_owned(),
             underlying: underlying.to_owned(),
             roots_only,
+            response,
+        })
+        .await
+        .map_err(|_| "Catalog worker stopped".to_owned())?;
+    result
+        .await
+        .map_err(|_| "Catalog response dropped".to_owned())?
+}
+
+async fn catalog_front_month(
+    catalog: Option<&mpsc::Sender<MarketCommand>>,
+    fallback: &Instrument,
+    exchange: &str,
+    underlying: &str,
+) -> Result<Vec<Instrument>, String> {
+    let Some(catalog) = catalog else {
+        return Ok(
+            if exchange_matches(fallback, exchange)
+                && (underlying.is_empty()
+                    || underlying.eq_ignore_ascii_case(&fallback.underlying_symbol))
+            {
+                vec![fallback.clone()]
+            } else {
+                Vec::new()
+            },
+        );
+    };
+    let (response, result) = oneshot::channel();
+    catalog
+        .send(MarketCommand::FrontMonthCatalog {
+            exchange: exchange.to_owned(),
+            underlying: underlying.to_owned(),
             response,
         })
         .await
@@ -2909,6 +3203,84 @@ mod tests {
         put_fixed_string(&mut message[12..44], server_order_id);
         put_fixed_string(&mut message[44..76], account_id);
         message
+    }
+
+    #[tokio::test]
+    async fn software_protection_accepts_one_leg_and_waits_for_its_cancel_before_exit() {
+        let instrument = Instrument::es("ESU6", "CME").unwrap();
+        let (commands, mut incoming) = mpsc::channel(4);
+        let (_events, event_receiver) = mpsc::channel(4);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let trading = TradingDataClient::new(commands, event_receiver);
+            handle_connection_with_all_services(stream, instrument, None, None, Some(trading))
+                .await.unwrap();
+        });
+        let mut order = test_order("working-leg", "paper-account");
+        order.symbol = "ESU6".into();
+        order.exchange = "CME".into();
+        order.client_order_id = "SSLAC-test".into();
+        order.order_type = 3;
+        let worker = tokio::spawn(async move {
+            let Some(TradingCommand::Protect(protection, result)) = incoming.recv().await else {
+                panic!("expected standalone protection");
+            };
+            assert_eq!(protection.position.account, "paper-account");
+            assert_eq!(protection.position.quantity, 4.0);
+            assert_eq!((protection.take_profit, protection.stop_loss, protection.tick_size), (None, Some(7016.0), 0.25));
+            let _ = result.send(Ok(()));
+
+            let Some(TradingCommand::PrepareExit(position, result)) = incoming.recv().await else {
+                panic!("expected to confirm the position and inspect working orders");
+            };
+            assert_eq!(position.symbol, "ESU6");
+            let _ = result.send(Ok(vec![order]));
+            let Some(TradingCommand::Cancel(cancel, result)) = incoming.recv().await else {
+                panic!("expected cancellation before exit");
+            };
+            assert_eq!(cancel.server_order_id, "working-leg");
+            let _ = result.send(Ok(()));
+            let Some(TradingCommand::PrepareExit(_, result)) = incoming.recv().await else {
+                panic!("expected cancellation confirmation");
+            };
+            let _ = result.send(Ok(vec![]));
+            let Some(TradingCommand::Exit(position, result)) = incoming.recv().await else {
+                panic!("expected native exit");
+            };
+            assert_eq!(position.quantity, 4.0);
+            let _ = result.send(Ok(()));
+        });
+        let mut request = [0; 212];
+        put_fixed_string(&mut request[4..68], "ESU6");
+        put_fixed_string(&mut request[68..84], "CME");
+        put_fixed_string(&mut request[84..116], "paper-account");
+        put_f64(&mut request, 116, 4.0);
+        request[124..132].copy_from_slice(&42_u64.to_le_bytes());
+        put_fixed_string(&mut request[132..156], "AC-test");
+        put_f64(&mut request, 156, f64::NAN);
+        put_f64(&mut request, 164, 7016.0);
+        put_f64(&mut request, 172, 7018.0);
+        put_fixed_string(&mut request[180..212], "working-leg");
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&encoding_request(2)).await.unwrap();
+        assert_eq!(read_wire_message(&mut client).await.len(), ENCODING_MESSAGE_SIZE);
+        client.write_all(&logon_request(30)).await.unwrap();
+        let logon = read_wire_message(&mut client).await;
+        assert_eq!(read_i32(&logon, 172) & !MARKET_EXIT_CAPABILITY, POSITION_ACTION_VERSION);
+        for (kind, size) in [(PROTECT_POSITION, 180), (TRIGGER_SOFTWARE_EXIT, 212)] {
+            put_u16(&mut request, 0, size as u16);
+            put_u16(&mut request, 2, kind);
+            client.write_all(&request[..size]).await.unwrap();
+            let frame = read_wire_message(&mut client).await;
+            assert_eq!(u16::from_le_bytes(frame[2..4].try_into().unwrap()), POSITION_ACTION_RESULT);
+            assert_eq!(&frame[4..12], &42_u64.to_le_bytes());
+            assert_eq!(frame[12], 1);
+        }
+        client.shutdown().await.unwrap();
+        worker.await.unwrap();
+        server.await.unwrap();
     }
 
     fn current_positions_request(
@@ -3518,8 +3890,8 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             }
             match commands_rx.recv().await.unwrap() {
-                TradingCommand::Balance(response) => response
-                    .send(Ok(AccountBalance {
+                TradingCommand::Balances(response) => response
+                    .send(Ok(vec![AccountBalance {
                         account_id: "paper-account".to_owned(),
                         currency: "USD".to_owned(),
                         cash_balance: 100_000.0,
@@ -3527,7 +3899,7 @@ mod tests {
                         open_profit_loss: 0.0,
                         daily_profit_loss: 0.0,
                         trading_disabled: false,
-                    }))
+                    }]))
                     .unwrap(),
                 other => panic!("unexpected command: {other:?}"),
             }
@@ -3602,7 +3974,7 @@ mod tests {
         assert!(
             read_fixed_string(&balance_reject[8..104])
                 .unwrap()
-                .contains("Unknown Paper trade account")
+                .contains("Unknown trade account")
         );
 
         client.shutdown().await.unwrap();
@@ -3721,6 +4093,7 @@ mod tests {
                 | MarketCommand::UnsubscribeDepth { .. }
                 | MarketCommand::ListCatalogExchanges { .. }
                 | MarketCommand::EnumerateCatalog { .. }
+                | MarketCommand::FrontMonthCatalog { .. }
                 | MarketCommand::Snapshot { .. }
                 | MarketCommand::DepthSnapshot { .. }
                 | MarketCommand::SearchCatalog { .. }

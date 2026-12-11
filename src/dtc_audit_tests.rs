@@ -302,7 +302,7 @@ async fn bracket_parent_is_rejected_before_sending_any_order() {
 async fn incompatible_contract_tick_is_rejected_before_submission() {
     let (commands, mut rx) = mpsc::channel(1);
     let mut instrument = Instrument::es("ESU6", "CME").unwrap();
-    instrument.min_price_increment = 0.01;
+    instrument.min_price_increment = 0.0;
     let response = handle_trading_request(
         SUBMIT_NEW_SINGLE_ORDER,
         &single_order(),

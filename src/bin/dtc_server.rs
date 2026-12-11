@@ -8,7 +8,6 @@ use rithmic_dtc_bridge::{
     rithmic_feed::RithmicFeed,
     trading_feed::RithmicTradingFeed,
 };
-use rithmic_rs::RithmicEnv;
 use tokio::net::TcpListener;
 
 const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:11099";
@@ -54,11 +53,8 @@ async fn connect_dtc_services(accounts: &DtcAccounts) -> Result<DtcServices, Str
     };
     let trading = if accounts.trading_enabled {
         let config = accounts.trading.login.config()?;
-        if config.env != RithmicEnv::Demo {
-            return Err("交易账号只允许 demo/Paper 环境".to_owned());
-        }
         Some(Arc::new(
-            RithmicTradingFeed::connect(config, accounts.trading.account()?)
+            RithmicTradingFeed::connect(config, accounts.trading.optional_account()?)
                 .await
                 .map_err(|e| e.to_string())?,
         ))

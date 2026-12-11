@@ -130,6 +130,11 @@ pub enum MarketCommand {
         roots_only: bool,
         response: oneshot::Sender<Result<Vec<Instrument>, String>>,
     },
+    FrontMonthCatalog {
+        exchange: String,
+        underlying: String,
+        response: oneshot::Sender<Result<Vec<Instrument>, String>>,
+    },
     ResolveCatalogInstrument {
         symbol: String,
         exchange: String,
@@ -453,6 +458,8 @@ pub struct NewOrderRequest {
     pub quantity: f64,
     pub time_in_force: i32,
     pub is_automated: bool,
+    #[serde(default)]
+    pub tick_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -473,19 +480,54 @@ pub struct CancelOrderRequest {
     pub account_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionAction {
+    pub account: String,
+    pub symbol: String,
+    pub exchange: String,
+    pub quantity: f64,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtectPosition {
+    pub position: PositionAction,
+    pub take_profit: Option<f64>,
+    pub stop_loss: Option<f64>,
+    pub reference: f64,
+    pub tick_size: f64,
+}
+
 #[derive(Debug)]
 pub enum TradingCommand {
     Accounts(oneshot::Sender<Result<Vec<TradeAccount>, String>>),
+    FillHistory(String, i64, oneshot::Sender<Result<Vec<TradingFill>, String>>),
     OpenOrders(oneshot::Sender<Result<Vec<TradingOrder>, String>>),
     OrderState(
         String,
         oneshot::Sender<Result<Option<TradingOrder>, String>>,
     ),
     Positions(oneshot::Sender<Result<Vec<TradingPosition>, String>>),
-    Balance(oneshot::Sender<Result<AccountBalance, String>>),
+    Balances(oneshot::Sender<Result<Vec<AccountBalance>, String>>),
     Submit(NewOrderRequest, oneshot::Sender<Result<(), String>>),
     Modify(ModifyOrderRequest, oneshot::Sender<Result<(), String>>),
     Cancel(CancelOrderRequest, oneshot::Sender<Result<(), String>>),
+    Protect(ProtectPosition, oneshot::Sender<Result<(), String>>),
+    PrepareExit(PositionAction, oneshot::Sender<Result<Vec<TradingOrder>, String>>),
+    Exit(PositionAction, oneshot::Sender<Result<(), String>>),
+}
+
+#[derive(Debug)]
+pub struct TradingFill {
+    pub account: String,
+    pub symbol: String,
+    pub exchange: String,
+    pub order_id: String,
+    pub execution_id: String,
+    pub side: i32,
+    pub price: f64,
+    pub quantity: f64,
+    pub datetime_us: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -551,14 +593,14 @@ impl TradingControl {
         rx.await
             .map_err(|_| "positions response dropped".to_owned())?
     }
-    pub async fn balance(&self) -> Result<AccountBalance, String> {
+    pub async fn balances(&self) -> Result<Vec<AccountBalance>, String> {
         let (tx, rx) = oneshot::channel();
         self.commands
-            .send(TradingCommand::Balance(tx))
+            .send(TradingCommand::Balances(tx))
             .await
             .map_err(|_| "trading service stopped".to_owned())?;
         rx.await
-            .map_err(|_| "balance response dropped".to_owned())?
+            .map_err(|_| "balances response dropped".to_owned())?
     }
     pub async fn submit(&self, request: NewOrderRequest) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();

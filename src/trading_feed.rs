@@ -12,9 +12,10 @@ use std::{
 };
 
 use rithmic_rs::{
-    ConnectStrategy, LoginConfig, ManualOrAutoEntry, OrderSide, OrderStatus, OrderType,
-    RithmicAccount, RithmicCancelOrder, RithmicConfig, RithmicEnv, RithmicModifyOrder,
-    RithmicOrder, RithmicOrderPlant, RithmicPnlPlant, TimeInForce,
+    ConnectStrategy, FillHistoryRange, LoginConfig, ManualOrAutoEntry, OrderSide, OrderStatus, OrderType,
+    RithmicAccount, RithmicCancelOrder, RithmicConfig, RithmicEnv, RithmicExitPosition,
+    RithmicModifyOrder, RithmicOcoOrder, RithmicOcoOrderLeg, RithmicOrder, RithmicOrderPlant,
+    RithmicPnlPlant, TimeInForce,
     rti::{ExchangeOrderNotification, RithmicOrderNotification, messages::RithmicMessage},
 };
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -23,7 +24,8 @@ use crate::{
     identity::synthetic_mac,
     market_gateway::{
         AccountBalance, CancelOrderRequest, ModifyOrderRequest, NewOrderRequest, TradeAccount,
-        TradingCommand, TradingDataClient, TradingEvent, TradingOrder, TradingPosition,
+        PositionAction, ProtectPosition, TradingCommand, TradingDataClient, TradingEvent,
+        TradingFill, TradingOrder, TradingPosition,
     },
 };
 
@@ -47,53 +49,40 @@ pub struct RithmicTradingFeed {
 
 impl RithmicTradingFeed {
     pub async fn connect_from_env() -> Result<Self, TradingError> {
-        require_paper_trading_enabled()?;
-        let config = RithmicConfig::from_env(RithmicEnv::Demo).map_err(|error| {
+        require_trading_enabled()?;
+        let environment = env::var("RITHMIC_ENV").unwrap_or_else(|_| "demo".to_owned());
+        let environment = RithmicEnv::from_str(environment.trim())
+            .map_err(|error| TradingError(format!("Rithmic environment invalid: {error}")))?;
+        let config = RithmicConfig::from_env(environment).map_err(|error| {
             TradingError(format!("Rithmic trading configuration failed: {error}"))
         })?;
-        let account = RithmicAccount::from_env(RithmicEnv::Demo).map_err(|error| {
-            TradingError(format!(
-                "Rithmic Paper account configuration failed: {error}"
-            ))
-        })?;
+        let account = RithmicAccount::from_env(environment).ok().filter(|acc| {
+            !acc.account_id.trim().is_empty()
+                && !acc.fcm_id.trim().is_empty()
+                && !acc.ib_id.trim().is_empty()
+        });
         Self::connect(config, account).await
     }
 
     pub async fn connect(
         config: RithmicConfig,
-        account: RithmicAccount,
+        account: Option<RithmicAccount>,
     ) -> Result<Self, TradingError> {
-        if config.env != RithmicEnv::Demo {
-            return Err(TradingError(
-                "DTC trading account must use the Rithmic demo environment".to_owned(),
-            ));
-        }
-        let order_session = establish_order_session(&config, &account).await?;
-        let pnl_session = match establish_pnl_session(&config, &account).await {
+        let order_session = establish_order_session(&config, account.as_ref()).await?;
+        let discovered_accounts = order_session.accounts();
+        let pnl_session = match establish_pnl_session(&config, &discovered_accounts).await {
             Ok(session) => session,
             Err(error) => {
-                let _ = order_session.handle.disconnect().await;
-                let _ = order_session.plant.await_shutdown().await;
+                let _ = order_session.shutdown().await;
                 return Err(error);
             }
         };
-        let OrderSession {
-            plant,
-            handle,
-            updates,
-        } = order_session;
-        let PnlSession {
-            plant: pnl_plant,
-            handle: pnl_handle,
-            updates: pnl_updates,
-        } = pnl_session;
-
         let max_quantity = env::var("RITHMIC_MAX_ORDER_QUANTITY")
             .ok()
             .and_then(|value| value.parse::<i32>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(1);
-        let allow_market_orders = env_flag("RITHMIC_ALLOW_MARKET_ORDERS");
+        let allow_market_orders = market_exits_enabled();
         let safety_cancel_secs = env::var("RITHMIC_ORDER_SAFETY_CANCEL_SECS")
             .ok()
             .and_then(|value| value.parse::<i32>().ok())
@@ -104,56 +93,54 @@ impl RithmicTradingFeed {
         let pnl_ready = Arc::new(AtomicBool::new(true));
         let event_tx = events.clone();
         let positions = Arc::new(RwLock::new(HashMap::<String, TradingPosition>::new()));
-        let balance = Arc::new(RwLock::new(None::<AccountBalance>));
+        let balances = Arc::new(RwLock::new(HashMap::<String, AccountBalance>::new()));
+        let pnl_accounts = Arc::new(RwLock::new(discovered_accounts));
         let positions_for_orders = Arc::clone(&positions);
-        let balance_for_orders = Arc::clone(&balance);
-        let account_for_task = account.clone();
+        let balances_for_orders = Arc::clone(&balances);
+        let pnl_accounts_for_orders = Arc::clone(&pnl_accounts);
+        let account_filter_for_task = account.clone();
         let order_ready_for_task = Arc::clone(&order_ready);
         let config = Arc::new(config);
         let order_config = Arc::clone(&config);
         tokio::spawn(async move {
             let mut orders = HashMap::<String, TradingOrder>::new();
             let mut used_client_order_ids = HashSet::<String>::new();
-            let mut session = Some(OrderSession {
-                plant,
-                handle,
-                updates,
-            });
+            let mut symbol_ticks = HashMap::<String, f64>::new();
+            let mut pending_actions = HashMap::new();
+            let mut session = Some(order_session);
             let mut backoff = Duration::from_millis(500);
             loop {
-                let OrderSession {
-                    plant,
-                    handle,
-                    mut updates,
-                } = session.take().expect("order session must be connected");
+                let mut active = session.take().expect("order session must be connected");
+                *pnl_accounts_for_orders.write().await = active.accounts();
                 order_ready_for_task.store(true, Ordering::Release);
                 let disconnect_reason = loop {
                     tokio::select! {
                         command = command_rx.recv() => {
                             let Some(command) = command else {
-                                let _ = handle.disconnect().await;
-                                let _ = plant.await_shutdown().await;
+                                let _ = active.shutdown().await;
                                 order_ready_for_task.store(false, Ordering::Release);
                                 return;
                             };
                             handle_command(
                                 command,
-                                &handle,
-                                &account_for_task,
+                                &active.handles,
                                 &mut orders,
                                 &mut used_client_order_ids,
+                                &mut symbol_ticks,
+                                &mut pending_actions,
                                 &positions_for_orders,
-                                &balance_for_orders,
+                                &balances_for_orders,
                                 max_quantity,
                                 allow_market_orders,
                                 safety_cancel_secs,
                             ).await;
                         }
-                        update = updates.recv() => {
+                        update = active.updates.recv() => {
                             match update {
-                                Ok(response) => {
+                                Some((account_id, Ok(response))) => {
                                     if let Some(reason) = apply_order_response(
                                         response,
+                                        &account_id,
                                         &mut orders,
                                         &mut used_client_order_ids,
                                         &event_tx,
@@ -161,12 +148,8 @@ impl RithmicTradingFeed {
                                         break reason;
                                     }
                                 }
-                                Err(broadcast::error::RecvError::Lagged(count)) => {
-                                    break format!("Rithmic Order Plant stream lagged by {count} messages");
-                                }
-                                Err(broadcast::error::RecvError::Closed) => {
-                                    break "Rithmic Order Plant stream closed".to_owned();
-                                }
+                                Some((_, Err(reason))) => break reason,
+                                None => break "Rithmic Order Plant stream closed".to_owned(),
                             }
                         }
                     }
@@ -175,14 +158,13 @@ impl RithmicTradingFeed {
                 let _ = event_tx.send(TradingEvent::Error(format!(
                     "{disconnect_reason}; rejecting order requests while reconnecting"
                 )));
-                handle.abort();
-                let _ = plant.await_shutdown().await;
+                active.abort_and_shutdown().await;
                 orders.clear();
                 while let Ok(command) = command_rx.try_recv() {
                     reject_command(command, "Rithmic Order Plant is reconnecting");
                 }
                 loop {
-                    match establish_order_session(&order_config, &account_for_task).await {
+                    match establish_order_session(&order_config, account_filter_for_task.as_ref()).await {
                         Ok(connected) => {
                             session = Some(connected);
                             backoff = Duration::from_millis(500);
@@ -201,31 +183,22 @@ impl RithmicTradingFeed {
             }
         });
         let pnl_event_tx = events.clone();
-        let pnl_account = account.clone();
         let pnl_ready_for_task = Arc::clone(&pnl_ready);
         let pnl_config = Arc::clone(&config);
         tokio::spawn(async move {
-            let mut session = Some(PnlSession {
-                plant: pnl_plant,
-                handle: pnl_handle,
-                updates: pnl_updates,
-            });
+            let mut session = Some(pnl_session);
             let mut backoff = Duration::from_millis(500);
             loop {
-                let PnlSession {
-                    plant,
-                    handle,
-                    mut updates,
-                } = session.take().expect("PnL session must be connected");
+                let mut active = session.take().expect("PnL session must be connected");
                 pnl_ready_for_task.store(true, Ordering::Release);
                 let disconnect_reason = loop {
-                    match updates.recv().await {
-                        Ok(response) => {
+                    match active.updates.recv().await {
+                        Some((account, Ok(response))) => {
                             if let Some(reason) = apply_pnl_response(
                                 response,
-                                &pnl_account,
+                                &account,
                                 &positions,
-                                &balance,
+                                &balances,
                                 &pnl_event_tx,
                             )
                             .await
@@ -233,24 +206,20 @@ impl RithmicTradingFeed {
                                 break reason;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(count)) => {
-                            break format!("Rithmic PnL Plant stream lagged by {count} messages");
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            break "Rithmic PnL Plant stream closed".to_owned();
-                        }
+                        Some((_, Err(reason))) => break reason,
+                        None => break "Rithmic PnL Plant stream closed".to_owned(),
                     }
                 };
                 pnl_ready_for_task.store(false, Ordering::Release);
                 let _ = pnl_event_tx.send(TradingEvent::Error(format!(
                     "{disconnect_reason}; PnL snapshots unavailable while reconnecting"
                 )));
-                handle.abort();
-                let _ = plant.await_shutdown().await;
+                active.abort_and_shutdown().await;
                 positions.write().await.clear();
-                *balance.write().await = None;
+                balances.write().await.clear();
                 loop {
-                    match establish_pnl_session(&pnl_config, &pnl_account).await {
+                    let accounts_snapshot = pnl_accounts.read().await.clone();
+                    match establish_pnl_session(&pnl_config, &accounts_snapshot).await {
                         Ok(connected) => {
                             session = Some(connected);
                             backoff = Duration::from_millis(500);
@@ -284,8 +253,11 @@ impl RithmicTradingFeed {
         tokio::spawn(async move {
             while let Some(command) = command_rx.recv().await {
                 let ready = match &command {
-                    TradingCommand::Positions(_) | TradingCommand::Balance(_) => {
+                    TradingCommand::Positions(_) | TradingCommand::Balances(_) => {
                         pnl_ready.load(Ordering::Acquire)
+                    }
+                    TradingCommand::Protect(..) | TradingCommand::PrepareExit(..) | TradingCommand::Exit(..) => {
+                        pnl_ready.load(Ordering::Acquire) && order_ready.load(Ordering::Acquire)
                     }
                     _ => order_ready.load(Ordering::Acquire),
                 };
@@ -362,71 +334,199 @@ async fn connect_pnl_plant(config: &RithmicConfig) -> Result<RithmicPnlPlant, Tr
     )))
 }
 
+struct AccountOrderHandle {
+    account: RithmicAccount,
+    handle: Arc<rithmic_rs::RithmicOrderPlantHandle>,
+}
+
 struct OrderSession {
     plant: RithmicOrderPlant,
-    handle: rithmic_rs::RithmicOrderPlantHandle,
-    updates: rithmic_rs::SubscriptionFilter,
+    handles: HashMap<String, AccountOrderHandle>,
+    account_order: Vec<RithmicAccount>,
+    disconnect_handle: rithmic_rs::RithmicOrderPlantHandle,
+    updates: mpsc::Receiver<(String, Result<rithmic_rs::RithmicResponse, String>)>,
+}
+
+impl OrderSession {
+    fn accounts(&self) -> Vec<RithmicAccount> {
+        self.account_order.clone()
+    }
+
+    async fn shutdown(self) {
+        let _ = self.disconnect_handle.disconnect().await;
+        let _ = self.plant.await_shutdown().await;
+    }
+
+    async fn abort_and_shutdown(self) {
+        self.disconnect_handle.abort();
+        let _ = self.plant.await_shutdown().await;
+    }
 }
 
 struct PnlSession {
     plant: RithmicPnlPlant,
-    handle: rithmic_rs::RithmicPnlPlantHandle,
-    updates: rithmic_rs::SubscriptionFilter,
+    disconnect_handle: rithmic_rs::RithmicPnlPlantHandle,
+    updates: mpsc::Receiver<(RithmicAccount, Result<rithmic_rs::RithmicResponse, String>)>,
+}
+
+impl PnlSession {
+    async fn abort_and_shutdown(self) {
+        self.disconnect_handle.abort();
+        let _ = self.plant.await_shutdown().await;
+    }
+}
+
+fn spawn_stream_forwarder<T: Clone + Send + 'static>(
+    tag: T,
+    stream_name: &'static str,
+    mut rx: rithmic_rs::SubscriptionFilter,
+    tx: mpsc::Sender<(T, Result<rithmic_rs::RithmicResponse, String>)>,
+) {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(response) => {
+                    if tx.send((tag.clone(), Ok(response))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    let _ = tx
+                        .send((
+                            tag.clone(),
+                            Err(format!("{stream_name} lagged by {count} messages")),
+                        ))
+                        .await;
+                    break;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    let _ = tx
+                        .send((tag.clone(), Err(format!("{stream_name} closed"))))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn collect_discovered_accounts(
+    discovered: Vec<rithmic_rs::RithmicResponse>,
+    filter: Option<&RithmicAccount>,
+) -> Result<Vec<RithmicAccount>, TradingError> {
+    let entries = discovered.iter().filter_map(|response| {
+        if response.error.is_some() {
+            return None;
+        }
+        match &response.message {
+            RithmicMessage::ResponseAccountList(found) => Some((
+                found.account_id.as_deref(),
+                found.fcm_id.as_deref(),
+                found.ib_id.as_deref(),
+            )),
+            _ => None,
+        }
+    });
+    collect_account_entries(entries, filter)
+}
+
+fn collect_account_entries<'a>(
+    entries: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>, Option<&'a str>)>,
+    filter: Option<&RithmicAccount>,
+) -> Result<Vec<RithmicAccount>, TradingError> {
+    let mut accounts = Vec::new();
+    let mut seen = HashSet::new();
+    for (account_id, fcm_id, ib_id) in entries {
+        let (Some(account_id), Some(fcm_id), Some(ib_id)) = (account_id, fcm_id, ib_id) else {
+            continue;
+        };
+        if account_id.trim().is_empty() || fcm_id.trim().is_empty() || ib_id.trim().is_empty() {
+            continue;
+        }
+        if let Some(target) = filter {
+            if account_id != target.account_id
+                || fcm_id != target.fcm_id
+                || ib_id != target.ib_id
+            {
+                continue;
+            }
+        }
+        if seen.insert(account_id.to_owned()) {
+            accounts.push(RithmicAccount::new(fcm_id, ib_id, account_id));
+        }
+    }
+    if accounts.is_empty() {
+        return Err(match filter {
+            Some(target) => TradingError(format!(
+                "configured account {} / {} / {} is not available to this login",
+                target.account_id, target.fcm_id, target.ib_id
+            )),
+            None => TradingError("no trading accounts available to this login".to_owned()),
+        });
+    }
+    Ok(accounts)
 }
 
 async fn establish_order_session(
     config: &RithmicConfig,
-    account: &RithmicAccount,
+    filter: Option<&RithmicAccount>,
 ) -> Result<OrderSession, TradingError> {
     let plant = connect_order_plant(config).await?;
-    let handle = plant.get_handle(account);
-    let setup =
-        async {
-            let mut login = LoginConfig::default();
-            login.mac_addr = Some(vec![synthetic_mac()]);
-            handle.login_with_config(login).await.map_err(|error| {
-                TradingError(format!("Rithmic Order Plant login failed: {error}"))
-            })?;
-            let discovered = handle.get_account_list().await.map_err(|error| {
-                TradingError(format!("Rithmic account discovery failed: {error}"))
-            })?;
-            let account_found = discovered.iter().any(|response| {
-                response.error.is_none()
-                    && matches!(
-                        &response.message,
-                        RithmicMessage::ResponseAccountList(found)
-                            if found.account_id.as_deref() == Some(&account.account_id)
-                                && found.fcm_id.as_deref() == Some(&account.fcm_id)
-                                && found.ib_id.as_deref() == Some(&account.ib_id)
-                    )
-            });
-            if !account_found {
-                return Err(TradingError(format!(
-                    "configured Paper account {} / {} / {} is not available to this login",
-                    account.account_id, account.fcm_id, account.ib_id
-                )));
-            }
-            handle
-                .trade_route_for("CME")
-                .await
-                .map_err(|error| TradingError(format!("CME trade route unavailable: {error}")))?;
-            let updates = handle.subscription_receiver.resubscribe();
+    let bootstrap = filter
+        .cloned()
+        .unwrap_or_else(|| RithmicAccount::new("", "", ""));
+    let bootstrap_handle = plant.get_handle(&bootstrap);
+    let setup = async {
+        let mut login = LoginConfig::default();
+        login.mac_addr = Some(vec![synthetic_mac()]);
+        bootstrap_handle
+            .login_with_config(login)
+            .await
+            .map_err(|error| TradingError(format!("Rithmic Order Plant login failed: {error}")))?;
+        let discovered = bootstrap_handle.get_account_list().await.map_err(|error| {
+            TradingError(format!("Rithmic account discovery failed: {error}"))
+        })?;
+        let account_order = collect_discovered_accounts(discovered, filter)?;
+        if let Err(error) = bootstrap_handle.trade_route_for("CME").await {
+            eprintln!("[Trading] CME trade route note: {error}");
+        }
+        let (tx, updates) = mpsc::channel(2048);
+        let mut handles = HashMap::with_capacity(account_order.len());
+        for account in &account_order {
+            let handle = plant.get_handle(account);
+            let rx = handle.subscription_receiver.resubscribe();
             checked_response(
                 handle.subscribe_order_updates().await,
                 "order update subscription",
             )?;
             checked_response(handle.show_orders().await, "open-order snapshot")?;
-            Ok(updates)
+            spawn_stream_forwarder(
+                account.account_id.clone(),
+                "Rithmic Order Plant stream",
+                rx,
+                tx.clone(),
+            );
+            handles.insert(
+                account.account_id.clone(),
+                AccountOrderHandle {
+                    account: account.clone(),
+                    handle: Arc::new(handle),
+                },
+            );
         }
-        .await;
+        Ok((handles, account_order, updates))
+    }
+    .await;
     match setup {
-        Ok(updates) => Ok(OrderSession {
+        Ok((handles, account_order, updates)) => Ok(OrderSession {
             plant,
-            handle,
+            handles,
+            account_order,
+            disconnect_handle: bootstrap_handle,
             updates,
         }),
         Err(error) => {
-            let _ = handle.disconnect().await;
+            let _ = bootstrap_handle.disconnect().await;
             let _ = plant.await_shutdown().await;
             Err(error)
         }
@@ -435,37 +535,45 @@ async fn establish_order_session(
 
 async fn establish_pnl_session(
     config: &RithmicConfig,
-    account: &RithmicAccount,
+    accounts: &[RithmicAccount],
 ) -> Result<PnlSession, TradingError> {
+    let first = accounts
+        .first()
+        .ok_or_else(|| TradingError("no trading accounts for PnL session".to_owned()))?;
     let plant = connect_pnl_plant(config).await?;
-    let handle = plant.get_handle(account);
+    let disconnect_handle = plant.get_handle(first);
     let setup = async {
         let mut login = LoginConfig::default();
         login.mac_addr = Some(vec![synthetic_mac()]);
-        handle
+        disconnect_handle
             .login_with_config(login)
             .await
             .map_err(|error| TradingError(format!("Rithmic PnL Plant login failed: {error}")))?;
-        let updates = handle.subscription_receiver.resubscribe();
-        checked_response(
-            handle.subscribe_pnl_updates().await,
-            "PnL update subscription",
-        )?;
-        checked_response(
-            handle.get_pnl_position_snapshot().await,
-            "PnL position snapshot",
-        )?;
+        let (tx, updates) = mpsc::channel(2048);
+        for account in accounts {
+            let handle = plant.get_handle(account);
+            let rx = handle.subscription_receiver.resubscribe();
+            checked_response(
+                handle.subscribe_pnl_updates().await,
+                "PnL update subscription",
+            )?;
+            checked_response(
+                handle.get_pnl_position_snapshot().await,
+                "PnL position snapshot",
+            )?;
+            spawn_stream_forwarder(account.clone(), "Rithmic PnL Plant stream", rx, tx.clone());
+        }
         Ok(updates)
     }
     .await;
     match setup {
         Ok(updates) => Ok(PnlSession {
             plant,
-            handle,
+            disconnect_handle,
             updates,
         }),
         Err(error) => {
-            let _ = handle.disconnect().await;
+            let _ = disconnect_handle.disconnect().await;
             let _ = plant.await_shutdown().await;
             Err(error)
         }
@@ -503,6 +611,7 @@ fn is_trading_connection_loss(
 
 fn apply_order_response(
     response: rithmic_rs::RithmicResponse,
+    default_account_id: &str,
     orders: &mut HashMap<String, TradingOrder>,
     used_client_order_ids: &mut HashSet<String>,
     events: &broadcast::Sender<TradingEvent>,
@@ -514,7 +623,7 @@ fn apply_order_response(
         let _ = events.send(TradingEvent::Error(error.to_string()));
         return None;
     }
-    let order = match response.message {
+    let mut order = match response.message {
         RithmicMessage::RithmicOrderNotification(notification) => {
             eprintln!(
                 "[Trading] Rithmic order basket={:?} notify={:?} status={:?} price={:?} filled={:?} remaining={:?} completion={:?}",
@@ -543,6 +652,11 @@ fn apply_order_response(
         }
         _ => None,
     };
+    if let Some(order) = order.as_mut() {
+        if order.account_id.is_empty() && !default_account_id.is_empty() {
+            order.account_id = default_account_id.to_owned();
+        }
+    }
     if let Some(order) = order {
         apply_mapped_order(order, orders, used_client_order_ids, events);
     }
@@ -579,7 +693,7 @@ async fn apply_pnl_response(
     response: rithmic_rs::RithmicResponse,
     account: &RithmicAccount,
     positions: &Arc<RwLock<HashMap<String, TradingPosition>>>,
-    balance: &Arc<RwLock<Option<AccountBalance>>>,
+    balances: &Arc<RwLock<HashMap<String, AccountBalance>>>,
     events: &broadcast::Sender<TradingEvent>,
 ) -> Option<String> {
     if let Some(reason) = trading_connection_loss(&response) {
@@ -591,8 +705,14 @@ async fn apply_pnl_response(
     }
     match response.message {
         RithmicMessage::InstrumentPnLPositionUpdate(update) => {
-            if let Some(position) = map_position(update) {
-                let key = format!("{}.{}", position.symbol, position.exchange);
+            if let Some(mut position) = map_position(update) {
+                if position.account_id.is_empty() {
+                    position.account_id = account.account_id.clone();
+                }
+                let key = format!(
+                    "{}.{}.{}",
+                    position.account_id, position.symbol, position.exchange
+                );
                 if position.quantity == 0.0 {
                     positions.write().await.remove(&key);
                 } else {
@@ -603,7 +723,10 @@ async fn apply_pnl_response(
         }
         RithmicMessage::AccountPnLPositionUpdate(update) => {
             let value = map_balance(update, account);
-            *balance.write().await = Some(value.clone());
+            balances
+                .write()
+                .await
+                .insert(value.account_id.clone(), value.clone());
             let _ = events.send(TradingEvent::Balance(value));
         }
         _ => {}
@@ -611,17 +734,10 @@ async fn apply_pnl_response(
     None
 }
 
-fn require_paper_trading_enabled() -> Result<(), TradingError> {
-    let environment = env::var("RITHMIC_ENV").unwrap_or_else(|_| "demo".to_owned());
-    if !environment.eq_ignore_ascii_case("demo") {
-        return Err(TradingError(
-            "trading is hard-locked to RITHMIC_ENV=demo".to_owned(),
-        ));
-    }
+fn require_trading_enabled() -> Result<(), TradingError> {
     if !env_flag("RITHMIC_ENABLE_TRADING") {
         return Err(TradingError(
-            "trading is disabled; set RITHMIC_ENABLE_TRADING=true only for Paper Trading"
-                .to_owned(),
+            "trading is disabled; set RITHMIC_ENABLE_TRADING=true".to_owned(),
         ));
     }
     Ok(())
@@ -634,6 +750,10 @@ fn env_flag(name: &str) -> bool {
             "1" | "true" | "yes"
         )
     })
+}
+
+pub(crate) fn market_exits_enabled() -> bool {
+    env_flag("RITHMIC_ALLOW_MARKET_ORDERS")
 }
 
 fn checked_response<T>(
@@ -661,6 +781,55 @@ impl ResponseError for rithmic_rs::RithmicResponse {
     }
 }
 
+async fn fill_history(
+    handle: &rithmic_rs::RithmicOrderPlantHandle, account: &str, start: i64,
+) -> Result<Vec<TradingFill>, String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?.as_secs();
+    let finish = i32::try_from(now).map_err(|error| error.to_string())?;
+    let start = i32::try_from(start).map_err(|error| error.to_string())?;
+    let replies = handle.show_fill_history(FillHistoryRange::ssboe(start, finish), None)
+        .await.map_err(|error| error.to_string())?;
+    let mut fills = Vec::new();
+    for response in replies {
+        if let Some(error) = response.error {
+            return Err(error.to_string());
+        }
+        if let RithmicMessage::ResponseShowFillHistory(reply) = response.message {
+            if let Some(fill) = map_historical_fill(reply, account) {
+                fills.push(fill);
+            }
+        }
+    }
+    fills.sort_by_key(|fill| fill.datetime_us);
+    Ok(fills)
+}
+
+fn map_historical_fill(reply: rithmic_rs::rti::ResponseShowFillHistory, account: &str) -> Option<TradingFill> {
+    if reply.account_id.as_deref().is_some_and(|id| !id.is_empty() && id != account) {
+        return None;
+    }
+    let price = reply.fill_price.filter(|price| price.is_finite() && price.abs() < f64::MAX)?;
+    let quantity = reply.fill_size.filter(|&quantity| quantity > 0)? as f64;
+    let seconds = reply.ssboe.filter(|&seconds| seconds > 0)?;
+    let side = match reply.transaction_type?.parse::<OrderSide>().ok()? {
+        OrderSide::Buy => 1,
+        OrderSide::Sell => 2,
+        _ => return None,
+    };
+    Some(TradingFill {
+        account: account.to_owned(),
+        symbol: reply.symbol.filter(|symbol| !symbol.is_empty())?,
+        exchange: reply.exchange.filter(|exchange| !exchange.is_empty())?,
+        order_id: reply.basket_id.filter(|id| !id.is_empty())?,
+        execution_id: reply.fill_id.filter(|id| !id.is_empty())?,
+        side,
+        price,
+        quantity,
+        datetime_us: i64::from(seconds) * 1_000_000 + i64::from(reply.usecs.unwrap_or(0)),
+    })
+}
+
 fn reject_command(command: TradingCommand, reason: &str) {
     let reason = reason.to_owned();
     match command {
@@ -670,18 +839,26 @@ fn reject_command(command: TradingCommand, reason: &str) {
         TradingCommand::OpenOrders(response) => {
             let _ = response.send(Err(reason));
         }
+        TradingCommand::FillHistory(_, _, response) => {
+            let _ = response.send(Err(reason));
+        }
         TradingCommand::OrderState(_, response) => {
             let _ = response.send(Err(reason));
         }
         TradingCommand::Positions(response) => {
             let _ = response.send(Err(reason));
         }
-        TradingCommand::Balance(response) => {
+        TradingCommand::Balances(response) => {
+            let _ = response.send(Err(reason));
+        }
+        TradingCommand::PrepareExit(_, response) => {
             let _ = response.send(Err(reason));
         }
         TradingCommand::Submit(_, response)
         | TradingCommand::Modify(_, response)
-        | TradingCommand::Cancel(_, response) => {
+        | TradingCommand::Cancel(_, response)
+        | TradingCommand::Protect(_, response)
+        | TradingCommand::Exit(_, response) => {
             let _ = response.send(Err(reason));
         }
     }
@@ -689,23 +866,29 @@ fn reject_command(command: TradingCommand, reason: &str) {
 
 async fn handle_command(
     command: TradingCommand,
-    handle: &rithmic_rs::RithmicOrderPlantHandle,
-    account: &RithmicAccount,
+    handles: &HashMap<String, AccountOrderHandle>,
     orders: &mut HashMap<String, TradingOrder>,
     used_client_order_ids: &mut HashSet<String>,
+    symbol_ticks: &mut HashMap<String, f64>,
+    pending_actions: &mut HashMap<(String, String, String), PendingPositionAction>,
     positions: &Arc<RwLock<HashMap<String, TradingPosition>>>,
-    balance: &Arc<RwLock<Option<AccountBalance>>>,
+    balances: &Arc<RwLock<HashMap<String, AccountBalance>>>,
     max_quantity: i32,
     allow_market_orders: bool,
     safety_cancel_secs: Option<i32>,
 ) {
     match command {
         TradingCommand::Accounts(response) => {
-            let _ = response.send(Ok(vec![TradeAccount {
-                account_id: account.account_id.clone(),
-                currency: "USD".to_owned(),
-                trading_disabled: false,
-            }]));
+            let mut accounts: Vec<TradeAccount> = handles
+                .values()
+                .map(|entry| TradeAccount {
+                    account_id: entry.account.account_id.clone(),
+                    currency: "USD".to_owned(),
+                    trading_disabled: false,
+                })
+                .collect();
+            accounts.sort_by(|left, right| left.account_id.cmp(&right.account_id));
+            let _ = response.send(Ok(accounts));
         }
         TradingCommand::OpenOrders(response) => {
             let _ = response.send(Ok(orders
@@ -717,38 +900,283 @@ async fn handle_command(
         TradingCommand::OrderState(id, response) => {
             let _ = response.send(Ok(orders.get(&id).cloned()));
         }
+        TradingCommand::FillHistory(account, start, response) => {
+            let Some(entry) = handles.get(&account) else {
+                let _ = response.send(Err("Unknown trading account".into()));
+                return;
+            };
+            let handle = Arc::clone(&entry.handle);
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(Duration::from_secs(8), fill_history(&handle, &account, start))
+                    .await.unwrap_or_else(|_| Err("Rithmic fill history timed out".into()));
+                let _ = response.send(result);
+            });
+        }
         TradingCommand::Positions(response) => {
             let _ = response.send(Ok(positions.read().await.values().cloned().collect()));
         }
-        TradingCommand::Balance(response) => {
-            let result = balance
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| "Rithmic has not published an account balance yet".to_owned());
+        TradingCommand::Balances(response) => {
+            let list: Vec<AccountBalance> = balances.read().await.values().cloned().collect();
+            let result = if list.is_empty() {
+                Err("Rithmic has not published an account balance yet".to_owned())
+            } else {
+                Ok(list)
+            };
             let _ = response.send(result);
         }
         TradingCommand::Submit(request, response) => {
-            let result = submit_order(
-                handle,
-                account,
-                request,
-                max_quantity,
-                allow_market_orders,
-                safety_cancel_secs,
-                used_client_order_ids,
-            )
-            .await;
+            let result = match handles.get(&request.account_id) {
+                Some(entry) => {
+                    submit_order(
+                        &entry.handle,
+                        &entry.account,
+                        request,
+                        max_quantity,
+                        allow_market_orders,
+                        safety_cancel_secs,
+                        used_client_order_ids,
+                        symbol_ticks,
+                    )
+                    .await
+                }
+                None => Err(format!("unknown trade account {}", request.account_id)),
+            };
             let _ = response.send(result);
         }
         TradingCommand::Modify(request, response) => {
-            let result = modify_order(handle, account, orders, request, max_quantity).await;
+            let result = match handles.get(&request.account_id) {
+                Some(entry) => {
+                    modify_order(
+                        &entry.handle,
+                        &entry.account,
+                        orders,
+                        symbol_ticks,
+                        request,
+                        max_quantity,
+                    )
+                    .await
+                }
+                None => Err(format!("unknown trade account {}", request.account_id)),
+            };
             let _ = response.send(result);
         }
         TradingCommand::Cancel(request, response) => {
-            let result = cancel_order(handle, account, orders, request).await;
+            let result = match handles.get(&request.account_id) {
+                Some(entry) => cancel_order(&entry.handle, &entry.account, orders, request).await,
+                None => Err(format!("unknown trade account {}", request.account_id)),
+            };
             let _ = response.send(result);
         }
+        TradingCommand::Protect(request, response) => {
+            let result = protect_position(request, handles, orders, positions, pending_actions,
+                max_quantity, safety_cancel_secs).await;
+            let _ = response.send(result);
+        }
+        TradingCommand::PrepareExit(request, response) => {
+            let result = if !allow_market_orders {
+                Err("Market orders are disabled in the gateway".into())
+            } else if !handles.contains_key(&request.account) {
+                Err("Unknown trade account".into())
+            } else {
+                check_position_state(&request, orders, positions, pending_actions).await.map(|()| {
+                    orders.values()
+                        .filter(|order| order_matches_position(order, &request) && !is_terminal(order.order_status))
+                        .cloned().collect()
+                })
+            };
+            let _ = response.send(result);
+        }
+        TradingCommand::Exit(request, response) => {
+            let result = exit_position(request, handles, orders, positions, pending_actions,
+                allow_market_orders).await;
+            let _ = response.send(result);
+        }
+    }
+}
+
+enum PendingPositionAction {
+    Protect { tags: Vec<String> },
+    Exit { quantity: f64 },
+}
+
+fn position_action_key(position: &PositionAction) -> (String, String, String) {
+    (position.account.clone(), position.symbol.clone(), position.exchange.clone())
+}
+
+fn order_matches_position(order: &TradingOrder, position: &PositionAction) -> bool {
+    order.account_id == position.account && order.symbol == position.symbol
+        && order.exchange == position.exchange
+}
+
+async fn check_position_state(
+    request: &PositionAction,
+    orders: &HashMap<String, TradingOrder>,
+    positions: &RwLock<HashMap<String, TradingPosition>>,
+    pending: &mut HashMap<(String, String, String), PendingPositionAction>,
+) -> Result<(), String> {
+    let quantity = positions.read().await.values().find(|position| {
+        position.account_id == request.account && position.symbol == request.symbol
+            && position.exchange == request.exchange
+    }).map_or(0.0, |position| position.quantity);
+    let key = position_action_key(request);
+    if let Some(action) = pending.get(&key) {
+        let observed = match action {
+            PendingPositionAction::Protect { tags } => {
+                // The worker can receive another request before order notifications.
+                tags.iter().all(|tag| orders.values().any(|order| {
+                    order_matches_position(order, request) && order.client_order_id == *tag
+                }))
+            }
+            PendingPositionAction::Exit { quantity: original_quantity } => quantity != *original_quantity,
+        };
+        if !observed {
+            return Err("A position action is still awaiting confirmation".into());
+        }
+        pending.remove(&key);
+    }
+    if quantity == 0.0 || quantity != request.quantity {
+        return Err("Position changed before the request could be sent".into());
+    }
+    Ok(())
+}
+
+fn require_no_working_orders(request: &PositionAction, orders: &HashMap<String, TradingOrder>) -> Result<(), String> {
+    if orders.values().any(|order| order_matches_position(order, request) && !is_terminal(order.order_status)) {
+        return Err("Working orders remain on this contract".into());
+    }
+    Ok(())
+}
+
+async fn protect_position(
+    request: ProtectPosition,
+    handles: &HashMap<String, AccountOrderHandle>,
+    orders: &HashMap<String, TradingOrder>,
+    positions: &RwLock<HashMap<String, TradingPosition>>,
+    pending: &mut HashMap<(String, String, String), PendingPositionAction>,
+    max_quantity: i32,
+    safety_cancel_secs: Option<i32>,
+) -> Result<(), String> {
+    let position = &request.position;
+    let handle = &handles.get(&position.account).ok_or("Unknown trade account")?.handle;
+    let quantity = validate_quantity(position.quantity.abs(), max_quantity)?;
+    let tp = request.take_profit.map(|price| validate_price(price, "TP", request.tick_size)).transpose()?;
+    let sl = request.stop_loss.map(|price| validate_price(price, "SL", request.tick_size)).transpose()?;
+    let long = position.quantity > 0.0;
+    if !request.reference.is_finite() || (tp.is_none() && sl.is_none())
+        || tp.is_some_and(|tp| if long { tp <= request.reference } else { tp >= request.reference })
+        || sl.is_some_and(|sl| if long { sl >= request.reference } else { sl <= request.reference })
+    {
+        return Err("Protection price must be on the closing side of the reference price".into());
+    }
+    check_position_state(position, orders, positions, pending).await?;
+    require_no_working_orders(position, orders)?;
+    let key = position_action_key(position);
+    let (tp, sl) = match (tp, sl) {
+        (Some(tp), Some(sl)) => (tp, sl),
+        (Some(price), None) | (None, Some(price)) => {
+            let (tag, order_type) = if tp.is_some() { ("STP", 2) } else { ("SSL", 3) };
+            let client_id = format!("{tag}{}", position.client_id);
+            let mut order = build_new_order(NewOrderRequest {
+                symbol: position.symbol.clone(),
+                exchange: position.exchange.clone(),
+                account_id: position.account.clone(),
+                client_order_id: client_id.clone(),
+                order_type,
+                buy_sell: if long { 2 } else { 1 },
+                price1: price, price2: 0.0, quantity: f64::from(quantity),
+                time_in_force: 1, is_automated: false, tick_size: Some(request.tick_size),
+            }, max_quantity, false)?;
+            if let Some(seconds) = safety_cancel_secs {
+                order = order.cancel_after_secs(seconds);
+            }
+            pending.insert(key.clone(), PendingPositionAction::Protect { tags: vec![client_id] });
+            let result = tokio::time::timeout(Duration::from_secs(10), handle.place_order(order)).await;
+            let responses = position_action_responses(result, pending, &key)?;
+            if responses.iter().filter_map(|response| response.error.as_ref()).any(definitely_rejected) {
+                pending.remove(&key);
+            }
+            return check_responses(&responses);
+        }
+        (None, None) => return Err("A protection price is required".into()),
+    };
+    let leg = |tag: &str, kind| RithmicOcoOrderLeg::new()
+        .symbol(&position.symbol).exchange(&position.exchange).quantity(quantity)
+        .transaction_type(if long { OrderSide::Sell } else { OrderSide::Buy })
+        .price_type(kind).duration(TimeInForce::Day)
+        .manual_or_auto(ManualOrAutoEntry::Manual)
+        .user_tag(format!("{tag}{}", position.client_id));
+    let mut order = RithmicOcoOrder::new()
+        .leg(leg("ATP", OrderType::Limit).price(tp))
+        .leg(leg("ASL", OrderType::StopMarket).trigger_price(sl));
+    if let Some(seconds) = safety_cancel_secs {
+        order = order.cancel_after_secs(seconds);
+    }
+    let order = order.build().map_err(|error| error.to_string())?;
+    pending.insert(key.clone(), PendingPositionAction::Protect {
+        tags: vec![format!("ATP{}", position.client_id), format!("ASL{}", position.client_id)],
+    });
+    let result = tokio::time::timeout(Duration::from_secs(10), handle.place_oco_order(order)).await;
+    let responses = position_action_responses(result, pending, &key)?;
+    let has_order = responses.iter().any(|response| matches!(&response.message,
+        RithmicMessage::ResponseOcoOrder(reply) if !reply.basket_id.is_empty()));
+    if !has_order && responses.iter().filter_map(|response| response.error.as_ref())
+        .any(definitely_rejected)
+    {
+        pending.remove(&key);
+    }
+    check_responses(&responses)?;
+    if !has_order {
+        return Err("Rithmic did not return OCO order IDs; check the working orders before retrying".into());
+    }
+    Ok(())
+}
+
+async fn exit_position(
+    position: PositionAction,
+    handles: &HashMap<String, AccountOrderHandle>,
+    orders: &HashMap<String, TradingOrder>,
+    positions: &RwLock<HashMap<String, TradingPosition>>,
+    pending: &mut HashMap<(String, String, String), PendingPositionAction>,
+    allow_market_orders: bool,
+) -> Result<(), String> {
+    let handle = &handles.get(&position.account).ok_or("Unknown trade account")?.handle;
+    if !allow_market_orders {
+        return Err("Market orders are disabled in the gateway".into());
+    }
+    check_position_state(&position, orders, positions, pending).await?;
+    require_no_working_orders(&position, orders)?;
+    let exit = RithmicExitPosition::new().symbol(&position.symbol).exchange(&position.exchange)
+        .manual_or_auto(ManualOrAutoEntry::Manual).build().map_err(|error| error.to_string())?;
+    let key = position_action_key(&position);
+    pending.insert(key.clone(), PendingPositionAction::Exit { quantity: position.quantity });
+    let result = tokio::time::timeout(Duration::from_secs(10), handle.exit_position(exit)).await;
+    let responses = position_action_responses(result, pending, &key)?;
+    if responses.iter().filter_map(|response| response.error.as_ref()).any(definitely_rejected) {
+        pending.remove(&key);
+    }
+    check_responses(&responses)
+}
+
+fn definitely_rejected(error: &rithmic_rs::RithmicError) -> bool {
+    matches!(error, rithmic_rs::RithmicError::InvalidArgument(_)
+        | rithmic_rs::RithmicError::NoTradeRoute { .. }
+        | rithmic_rs::RithmicError::RequestRejected(_))
+}
+
+fn position_action_responses(
+    result: Result<Result<Vec<rithmic_rs::RithmicResponse>, rithmic_rs::RithmicError>, tokio::time::error::Elapsed>,
+    pending: &mut HashMap<(String, String, String), PendingPositionAction>,
+    key: &(String, String, String),
+) -> Result<Vec<rithmic_rs::RithmicResponse>, String> {
+    match result {
+        Ok(Ok(responses)) => Ok(responses),
+        Ok(Err(error)) => {
+            if definitely_rejected(&error) {
+                pending.remove(key);
+            }
+            Err(error.to_string())
+        }
+        Err(_) => Err("Rithmic confirmation timed out. Check broker state before retrying.".into()),
     }
 }
 
@@ -760,6 +1188,7 @@ async fn submit_order(
     allow_market_orders: bool,
     safety_cancel_secs: Option<i32>,
     used_client_order_ids: &mut HashSet<String>,
+    symbol_ticks: &mut HashMap<String, f64>,
 ) -> Result<(), String> {
     validate_account(account, &request.account_id)?;
     if request.client_order_id.trim().is_empty() {
@@ -767,6 +1196,9 @@ async fn submit_order(
     }
     if used_client_order_ids.contains(&request.client_order_id) {
         return Err("ClientOrderID was already used in this trading session".to_owned());
+    }
+    if let Some(tick) = request.tick_size.filter(|value| value.is_finite() && *value > 0.0) {
+        symbol_ticks.insert(request.symbol.clone(), tick);
     }
     let client_order_id = request.client_order_id.clone();
     let mut order = build_new_order(request, max_quantity, allow_market_orders)?;
@@ -796,7 +1228,10 @@ fn build_new_order(
                 .to_owned(),
         );
     }
-    let tick_size = tick_size_for_symbol(&request.symbol);
+    let tick_size = request
+        .tick_size
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or_else(|| tick_size_for_symbol(&request.symbol));
     let mut order = RithmicOrder::new()
         .symbol(request.symbol)
         .exchange(request.exchange)
@@ -833,6 +1268,7 @@ async fn modify_order(
     handle: &rithmic_rs::RithmicOrderPlantHandle,
     account: &RithmicAccount,
     orders: &mut HashMap<String, TradingOrder>,
+    symbol_ticks: &HashMap<String, f64>,
     request: ModifyOrderRequest,
     max_quantity: i32,
 ) -> Result<(), String> {
@@ -840,6 +1276,9 @@ async fn modify_order(
     let existing = orders
         .get(&request.server_order_id)
         .ok_or_else(|| "unknown or non-working ServerOrderID".to_owned())?;
+    if !existing.account_id.is_empty() && existing.account_id != request.account_id {
+        return Err("order belongs to a different trade account".to_owned());
+    }
     if request.client_order_id != existing.client_order_id {
         return Err("ClientOrderID does not match the working order".to_owned());
     }
@@ -859,7 +1298,10 @@ async fn modify_order(
         return Err("changing TimeInForce is not supported".to_owned());
     }
     let order_type = dtc_order_type(existing.order_type)?;
-    let tick_size = tick_size_for_symbol(&existing.symbol);
+    let tick_size = symbol_ticks
+        .get(&existing.symbol)
+        .copied()
+        .unwrap_or_else(|| tick_size_for_symbol(&existing.symbol));
     let server_order_id = request.server_order_id.clone();
     let requested_price1 = request.price1;
     let requested_price2 = request.price2;
@@ -938,6 +1380,9 @@ async fn cancel_order(
     let existing = orders
         .get(&request.server_order_id)
         .ok_or_else(|| "unknown or non-working ServerOrderID".to_owned())?;
+    if !existing.account_id.is_empty() && existing.account_id != request.account_id {
+        return Err("order belongs to a different trade account".to_owned());
+    }
     if request.client_order_id != existing.client_order_id {
         return Err("ClientOrderID does not match the working order".to_owned());
     }
@@ -968,7 +1413,7 @@ fn validate_account(account: &RithmicAccount, requested: &str) -> Result<(), Str
     if requested == account.account_id {
         Ok(())
     } else {
-        Err(format!("unknown Paper trade account {requested}"))
+        Err(format!("unknown trade account {requested}"))
     }
 }
 
@@ -1331,6 +1776,7 @@ mod tests {
             quantity: 1.0,
             time_in_force: 1,
             is_automated: false,
+            tick_size: None,
         }
     }
 
@@ -1553,5 +1999,36 @@ mod tests {
             upstream_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn collects_and_deduplicates_discovered_accounts_with_optional_filter() {
+        let responses = vec![
+            (Some("ACC-1"), Some("FCM1"), Some("IB1")),
+            (Some("ACC-1"), Some("FCM1"), Some("IB1")),
+            (Some("ACC-2"), Some("FCM1"), Some("IB2")),
+            (Some(""), Some("FCM1"), Some("IB3")),
+        ];
+        let all = collect_account_entries(responses.clone(), None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].account_id, "ACC-1");
+        assert_eq!(all[1].account_id, "ACC-2");
+
+        let only_two = collect_account_entries(
+            responses,
+            Some(&RithmicAccount::new("FCM1", "IB2", "ACC-2")),
+        )
+        .unwrap();
+        assert_eq!(only_two.len(), 1);
+        assert_eq!(only_two[0].account_id, "ACC-2");
+    }
+
+    #[test]
+    fn explicit_contract_tick_size_allows_custom_contract_ticks() {
+        let mut request = new_request(2, 1.08505, f64::MAX);
+        request.symbol = "6EU6".to_owned();
+        request.tick_size = Some(0.00005);
+        let built = build_new_order(request, 5, false).unwrap();
+        assert_eq!(built.price, Some(1.08505));
     }
 }

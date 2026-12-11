@@ -72,6 +72,18 @@ pub struct TradingProfile {
 }
 
 impl TradingProfile {
+    pub fn optional_account(&self) -> Result<Option<RithmicAccount>, String> {
+        let fields = [
+            ("account_id", self.account_id.trim()),
+            ("fcm_id", self.fcm_id.trim()),
+            ("ib_id", self.ib_id.trim()),
+        ];
+        if fields.iter().all(|(_, value)| value.is_empty()) {
+            return Ok(None);
+        }
+        self.account().map(Some)
+    }
+
     pub fn account(&self) -> Result<RithmicAccount, String> {
         for (name, value) in [
             ("account_id", &self.account_id),
@@ -102,13 +114,8 @@ impl DtcAccounts {
         let market_env = env::var("RITHMIC_ENV").unwrap_or_else(|_| "demo".to_owned());
         let market_env = RithmicEnv::from_str(market_env.trim()).map_err(|e| e.to_string())?;
         let market = RithmicConfig::from_env(market_env).map_err(|e| e.to_string())?;
-        let trading = RithmicConfig::from_env(RithmicEnv::Demo).unwrap_or_else(|_| {
-            let mut fallback = market.clone();
-            fallback.env = RithmicEnv::Demo;
-            fallback.system_name = "Rithmic Paper Trading".to_owned();
-            fallback
-        });
-        let account = RithmicAccount::from_env(RithmicEnv::Demo)
+        let trading = RithmicConfig::from_env(market_env).unwrap_or_else(|_| market.clone());
+        let account = RithmicAccount::from_env(market_env)
             .unwrap_or_else(|_| RithmicAccount::new("", "", ""));
         Ok(Self {
             market: LoginProfile::from_config("Market data", market),
@@ -125,11 +132,8 @@ impl DtcAccounts {
     fn validate(&self) -> Result<(), String> {
         self.market.config()?;
         if self.trading_enabled {
-            let trading = self.trading.login.config()?;
-            if trading.env != RithmicEnv::Demo {
-                return Err("trading must remain in the demo environment".to_owned());
-            }
-            self.trading.account()?;
+            self.trading.login.config()?;
+            self.trading.optional_account()?;
         }
         Ok(())
     }

@@ -117,10 +117,12 @@ impl RithmicHistoryFeed {
         tokio::spawn(async move {
             let mut session = session;
             let mut session_generation = connection.generation();
+            let mut parallel_ticks = true;
             while let Some(command) = receiver.recv().await {
                 match command {
                     HistoryCommand::Load { request, response } => {
-                        if session.is_some() && session_generation != connection.generation() {
+                        if session_generation != connection.generation() {
+                            parallel_ticks = true;
                             eprintln!(
                                 "[History] Connection settings changed; logging in to the History Plant again"
                             );
@@ -144,13 +146,14 @@ impl RithmicHistoryFeed {
                             }
                         };
                         let total = chunks.len();
-                        // Each chunk is one bounded request. A chunk that loses the
-                        // connection (the History Plant closes idle sessions and
-                        // drops very large replays) reconnects and is retried, so a
-                        // long tick download survives a dropped socket instead of
-                        // failing as a whole. Exactly one response is sent per
-                        // chunk so the caller can track progress.
-                        for (index, chunk) in chunks.into_iter().enumerate() {
+                        let can_batch = request.record_interval == 0
+                            && request.tick_bar_length <= 1
+                            && (2..=MAX_PARALLEL_TICK_REPLAYS).contains(&total);
+                        'chunks: for (index, chunk) in chunks.iter().enumerate() {
+                            if response.is_closed() {
+                                break;
+                            }
+                            // Reconnect and retry the current chunk if the plant drops its socket.
                             let mut attempts = 0u8;
                             loop {
                                 if session.is_none() {
@@ -169,6 +172,44 @@ impl RithmicHistoryFeed {
                                             None
                                         }
                                     };
+                                }
+                                if can_batch
+                                    && parallel_ticks
+                                    && index == 0
+                                    && let Some(active) = session.as_ref()
+                                {
+                                    let replays = chunks.iter().cloned().map(|chunk| {
+                                        load_history_with_timeout(&active.handle, chunk)
+                                    });
+                                    let result = tokio::time::timeout(
+                                        PARALLEL_TICK_REPLAY_BUDGET,
+                                        futures_util::future::try_join_all(replays),
+                                    )
+                                    .await;
+                                    if let Ok(Ok(loaded)) = result {
+                                        for (offset, mut part) in loaded.into_iter().enumerate() {
+                                            part.is_final = offset + 1 == total;
+                                            if response.send(Ok(part)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        break 'chunks;
+                                    }
+
+                                    // Cancelled futures can leave requests registered on the plant.
+                                    // Reconnect before retrying the same windows sequentially.
+                                    parallel_ticks = false;
+                                    if let Some(stale) = session.take() {
+                                        stale.handle.abort();
+                                        let _ = stale.plant.await_shutdown().await;
+                                    }
+                                    eprintln!(
+                                        "[History] Parallel tick replay failed; falling back to sequential requests"
+                                    );
+                                    if response.is_closed() {
+                                        break 'chunks;
+                                    }
+                                    continue;
                                 }
                                 let result = match session.as_ref() {
                                     Some(active) => {
@@ -216,9 +257,6 @@ impl RithmicHistoryFeed {
                                     }
                                 }
                             }
-                            if response.is_closed() {
-                                break;
-                            }
                         }
                     }
                 }
@@ -251,6 +289,8 @@ impl RithmicHistoryFeed {
 
 /// Retries per chunk after a lost History Plant connection.
 const HISTORY_CHUNK_RETRIES: u8 = 2;
+const MAX_PARALLEL_TICK_REPLAYS: usize = 3;
+const PARALLEL_TICK_REPLAY_BUDGET: Duration = Duration::from_secs(10);
 
 /// Split one request into the bounded requests the worker actually sends.
 ///

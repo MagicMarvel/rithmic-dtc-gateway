@@ -5,17 +5,18 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use futures_util::stream::{self, StreamExt};
 use rithmic_rs::{
     ConnectStrategy, InstrumentInfo, LoginConfig, RithmicConfig, RithmicTickerPlant,
     RithmicTickerPlantHandle,
     api::RithmicResponse,
     error::RithmicError,
-    rti::{messages::RithmicMessage, request_search_symbols},
+    rti::{ResponseGetInstrumentByUnderlying, messages::RithmicMessage, request_search_symbols},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -32,6 +33,7 @@ use crate::{
 
 const MAX_PUBLISHED_CATALOG_PRODUCTS: usize = 32;
 const MARKET_CONNECTION_ATTEMPT_BUDGET: Duration = Duration::from_secs(20);
+static NEXT_CATALOG_LOOKUP: AtomicU64 = AtomicU64::new(1);
 const PRIORITY_CATALOG_PRODUCTS: &[(&str, &str)] = &[
     ("ES", "CME"),
     ("NQ", "CME"),
@@ -71,6 +73,7 @@ impl Error for FeedError {}
 struct CatalogCache {
     catalog: Arc<Mutex<Option<Vec<MarketInstrument>>>>,
     resolved: Arc<Mutex<HashMap<(String, String), MarketInstrument>>>,
+    front_months: Arc<Mutex<HashMap<(String, String), MarketInstrument>>>,
 }
 
 impl CatalogCache {
@@ -138,6 +141,34 @@ impl CatalogCache {
         }
     }
 
+    fn get_front_month(&self, underlying: &str, exchange: &str) -> Option<MarketInstrument> {
+        let key = Self::key(underlying, exchange);
+        if key.0.is_empty() || key.1.is_empty() {
+            return None;
+        }
+        self.front_months
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    fn insert_front_month(
+        &self,
+        underlying: &str,
+        exchange: &str,
+        instrument: &MarketInstrument,
+    ) {
+        let key = Self::key(underlying, exchange);
+        if key.0.is_empty() || key.1.is_empty() {
+            return;
+        }
+        self.front_months
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, instrument.clone());
+    }
+
     fn clear(&self) {
         *self
             .catalog
@@ -147,15 +178,18 @@ impl CatalogCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.front_months
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 
 #[derive(Clone)]
 pub struct RithmicFeed {
-    connection: SharedConnection,
-    initial_plant: Arc<Mutex<Option<RithmicTickerPlant>>>,
-    client_active: Arc<AtomicBool>,
-    catalog_cache: CatalogCache,
+    inbox: mpsc::Sender<SupervisorMsg>,
+    next_client_id: Arc<AtomicU64>,
+    publish_catalog_at_logon: bool,
 }
 
 impl RithmicFeed {
@@ -199,24 +233,13 @@ impl RithmicFeed {
     }
 
     fn spawn(connection: SharedConnection, initial_plant: Option<RithmicTickerPlant>) -> Self {
-        Self {
-            connection,
-            initial_plant: Arc::new(Mutex::new(initial_plant)),
-            client_active: Arc::new(AtomicBool::new(false)),
-            catalog_cache: CatalogCache::default(),
-        }
-    }
-
-    pub fn client(&self) -> MarketDataClient {
-        let (commands_tx, commands_rx) = mpsc::channel(32);
-        let (events_tx, events_rx) = mpsc::channel(4096);
+        let catalog_cache = CatalogCache::default();
+        let (inbox, inbox_rx) = mpsc::channel(256);
         tokio::spawn(run_market_supervisor(
-            self.connection.clone(),
-            Arc::clone(&self.initial_plant),
-            Arc::clone(&self.client_active),
-            self.catalog_cache.clone(),
-            commands_rx,
-            events_tx,
+            connection,
+            initial_plant,
+            catalog_cache,
+            inbox_rx,
         ));
         let publish_catalog_at_logon =
             env::var("DTC_PUBLISH_CATALOG_AT_LOGON").map_or(true, |value| {
@@ -225,12 +248,60 @@ impl RithmicFeed {
                     "0" | "false" | "no"
                 )
             });
-        if publish_catalog_at_logon {
+        Self {
+            inbox,
+            next_client_id: Arc::new(AtomicU64::new(1)),
+            publish_catalog_at_logon,
+        }
+    }
+
+    pub fn client(&self) -> MarketDataClient {
+        let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let (commands_tx, mut commands_rx) = mpsc::channel(32);
+        let (events_tx, events_rx) = mpsc::channel(4096);
+        let inbox = self.inbox.clone();
+        tokio::spawn(async move {
+            if inbox
+                .send(SupervisorMsg::Register {
+                    client_id,
+                    events: events_tx,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            while let Some(command) = commands_rx.recv().await {
+                if inbox
+                    .send(SupervisorMsg::Command { client_id, command })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = inbox.send(SupervisorMsg::Disconnect { client_id }).await;
+        });
+        if self.publish_catalog_at_logon {
             MarketDataClient::with_logon_catalog(commands_tx, events_rx)
         } else {
             MarketDataClient::new(commands_tx, events_rx)
         }
     }
+}
+
+enum SupervisorMsg {
+    Register {
+        client_id: u64,
+        events: mpsc::Sender<MarketEvent>,
+    },
+    Command {
+        client_id: u64,
+        command: MarketCommand,
+    },
+    Disconnect {
+        client_id: u64,
+    },
 }
 
 fn market_config(connection: &SharedConnection) -> Result<RithmicConfig, FeedError> {
@@ -280,38 +351,31 @@ enum SessionExit {
     Reconfigured,
 }
 
-struct ActiveClientGuard(Arc<AtomicBool>);
+async fn send_client_event(
+    clients: &HashMap<u64, mpsc::Sender<MarketEvent>>,
+    client_id: u64,
+    event: MarketEvent,
+) {
+    if let Some(tx) = clients.get(&client_id) {
+        let _ = tx.send(event).await;
+    }
+}
 
-impl Drop for ActiveClientGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+async fn broadcast_all(clients: &HashMap<u64, mpsc::Sender<MarketEvent>>, event: MarketEvent) {
+    for tx in clients.values() {
+        let _ = tx.send(event.clone()).await;
     }
 }
 
 async fn run_market_supervisor(
     connection: SharedConnection,
-    initial_plant: Arc<Mutex<Option<RithmicTickerPlant>>>,
-    client_active: Arc<AtomicBool>,
+    mut plant: Option<RithmicTickerPlant>,
     catalog_cache: CatalogCache,
-    mut commands: mpsc::Receiver<MarketCommand>,
-    events: mpsc::Sender<MarketEvent>,
+    mut inbox: mpsc::Receiver<SupervisorMsg>,
 ) {
-    while client_active
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        if commands.is_closed() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let _active_guard = ActiveClientGuard(client_active);
-    let mut plant = initial_plant
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    let mut subscriptions: HashMap<u32, (String, String)> = HashMap::new();
-    let mut depth: HashMap<u32, DepthSubscription> = HashMap::new();
+    let mut clients: HashMap<u64, mpsc::Sender<MarketEvent>> = HashMap::new();
+    let mut subscriptions: HashMap<(u64, u32), (String, String)> = HashMap::new();
+    let mut depth: HashMap<(u64, u32), DepthSubscription> = HashMap::new();
     let mut reconnecting = false;
     let mut backoff = Duration::from_millis(500);
     let mut generation = connection.watch();
@@ -323,11 +387,24 @@ async fn run_market_supervisor(
         let config = match connection.config() {
             Ok(config) => config,
             Err(error) => {
-                if commands.is_closed() {
-                    return;
+                broadcast_all(&clients, MarketEvent::FeedError(error)).await;
+                tokio::select! {
+                    msg = inbox.recv() => {
+                        match msg {
+                            Some(SupervisorMsg::Register { client_id, events }) => {
+                                clients.insert(client_id, events);
+                            }
+                            Some(SupervisorMsg::Disconnect { client_id }) => {
+                                clients.remove(&client_id);
+                                subscriptions.retain(|&(cid, _), _| cid != client_id);
+                                depth.retain(|&(cid, _), _| cid != client_id);
+                            }
+                            Some(SupervisorMsg::Command { .. }) => {}
+                            None => return,
+                        }
+                    }
+                    _ = generation.changed() => {}
                 }
-                let _ = events.send(MarketEvent::FeedError(error)).await;
-                let _ = generation.changed().await;
                 continue;
             }
         };
@@ -336,40 +413,59 @@ async fn run_market_supervisor(
             None => match connect_and_login_within(&config, ConnectStrategy::Simple).await {
                 Ok(plant) => plant,
                 Err(error) => {
-                    if commands.is_closed() {
-                        return;
+                    broadcast_all(&clients, MarketEvent::FeedError(error)).await;
+                    let sleep = tokio::time::sleep(backoff);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            msg = inbox.recv() => {
+                                match msg {
+                                    Some(SupervisorMsg::Register { client_id, events }) => {
+                                        clients.insert(client_id, events);
+                                    }
+                                    Some(SupervisorMsg::Disconnect { client_id }) => {
+                                        clients.remove(&client_id);
+                                        subscriptions.retain(|&(cid, _), _| cid != client_id);
+                                        depth.retain(|&(cid, _), _| cid != client_id);
+                                    }
+                                    Some(SupervisorMsg::Command { .. }) => {}
+                                    None => return,
+                                }
+                            }
+                            _ = generation.changed() => break,
+                            _ = &mut sleep => {
+                                backoff = (backoff * 2).min(Duration::from_secs(60));
+                                break;
+                            }
+                        }
                     }
-                    let _ = events.send(MarketEvent::FeedError(error)).await;
-                    // New settings cut the wait short.
-                    let _ = tokio::time::timeout(backoff, generation.changed()).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(60));
                     continue;
                 }
             },
         };
         let handle = Arc::new(current_plant.get_handle());
 
-        let _ = events
-            .send(MarketEvent::FeedStatus { available: true })
-            .await;
+        broadcast_all(&clients, MarketEvent::FeedStatus { available: true }).await;
 
         if reconnecting {
             match restore_subscriptions(&handle, &subscriptions, &mut depth).await {
                 Ok(warnings) => {
                     for warning in warnings {
-                        let _ = events.send(MarketEvent::FeedError(warning)).await;
+                        broadcast_all(&clients, MarketEvent::FeedError(warning)).await;
                     }
-                    for subscription in depth.values() {
-                        emit_depth_snapshot(subscription, &events, 0).await;
+                    for (&(client_id, _), subscription) in &depth {
+                        emit_depth_snapshot(client_id, subscription, &clients, 0).await;
                     }
                     backoff = Duration::from_millis(500);
                 }
                 Err(error) => {
-                    let _ = events
-                        .send(MarketEvent::FeedError(format!(
+                    broadcast_all(
+                        &clients,
+                        MarketEvent::FeedError(format!(
                             "Rithmic subscription restore failed: {error}"
-                        )))
-                        .await;
+                        )),
+                    )
+                    .await;
                     handle.abort();
                     let _ = current_plant.await_shutdown().await;
                     tokio::time::sleep(backoff).await;
@@ -383,8 +479,8 @@ async fn run_market_supervisor(
             Arc::clone(&handle),
             &config.user,
             &catalog_cache,
-            &mut commands,
-            &events,
+            &mut inbox,
+            &mut clients,
             &mut subscriptions,
             &mut depth,
             &mut generation,
@@ -397,14 +493,14 @@ async fn run_market_supervisor(
                 return;
             }
             SessionExit::Reconfigured => {
-                let _ = events
-                    .send(MarketEvent::FeedStatus { available: false })
-                    .await;
-                let _ = events
-                    .send(MarketEvent::FeedError(
+                broadcast_all(&clients, MarketEvent::FeedStatus { available: false }).await;
+                broadcast_all(
+                    &clients,
+                    MarketEvent::FeedError(
                         "Rithmic connection settings changed; logging in again".to_owned(),
-                    ))
-                    .await;
+                    ),
+                )
+                .await;
                 let _ = handle.disconnect().await;
                 let _ = current_plant.await_shutdown().await;
                 catalog_cache.clear();
@@ -412,14 +508,12 @@ async fn run_market_supervisor(
                 backoff = Duration::from_millis(500);
             }
             SessionExit::ConnectionLost(reason) => {
-                let _ = events
-                    .send(MarketEvent::FeedStatus { available: false })
-                    .await;
-                let _ = events.send(MarketEvent::FeedError(reason)).await;
+                broadcast_all(&clients, MarketEvent::FeedStatus { available: false }).await;
+                broadcast_all(&clients, MarketEvent::FeedError(reason)).await;
                 handle.abort();
                 let _ = current_plant.await_shutdown().await;
                 reconnecting = true;
-                if commands.is_closed() {
+                if inbox.is_closed() {
                     return;
                 }
                 tokio::time::sleep(backoff).await;
@@ -430,13 +524,13 @@ async fn run_market_supervisor(
 }
 
 /// Result of subscription work that runs off the market event loop.
-/// Result of subscription work that runs off the market event loop.
 ///
 /// The loop owns `subscriptions` and `depth`, so the work reports back and the
 /// loop commits the outcome. That keeps a slow upstream acknowledgement from
 /// stalling market data for every other symbol.
 enum SubscriptionWork {
     Subscribed {
+        client_id: u64,
         symbol_id: u32,
         symbol: String,
         exchange: String,
@@ -444,6 +538,7 @@ enum SubscriptionWork {
         result: Result<MarketSnapshot, String>,
     },
     DepthSubscribed {
+        client_id: u64,
         symbol_id: u32,
         response: oneshot::Sender<Result<Vec<DepthLevel>, String>>,
         result: Result<(DepthSubscription, Vec<DepthLevel>), String>,
@@ -456,22 +551,20 @@ enum SubscribeAck {
     Confirmed,
     Unconfirmed,
 }
+
+#[allow(clippy::too_many_arguments)]
 async fn run_connected_session(
     handle: Arc<RithmicTickerPlantHandle>,
     user: &str,
     catalog_cache: &CatalogCache,
-    commands: &mut mpsc::Receiver<MarketCommand>,
-    events: &mpsc::Sender<MarketEvent>,
-    subscriptions: &mut HashMap<u32, (String, String)>,
-    depth: &mut HashMap<u32, DepthSubscription>,
+    inbox: &mut mpsc::Receiver<SupervisorMsg>,
+    clients: &mut HashMap<u64, mpsc::Sender<MarketEvent>>,
+    subscriptions: &mut HashMap<(u64, u32), (String, String)>,
+    depth: &mut HashMap<(u64, u32), DepthSubscription>,
     generation: &mut tokio::sync::watch::Receiver<u64>,
 ) -> SessionExit {
     // Cleared on every upstream connection; never serve a stale pre-reconnect quote.
     let mut snapshots: HashMap<(String, String), MarketSnapshot> = HashMap::new();
-    // Subscription work runs in its own task: a slow upstream acknowledgement
-    // must never stop this loop from forwarding market data for every other
-    // symbol, which is what froze the whole terminal when a second symbol was
-    // subscribed while a Depth-by-Order book was already streaming.
     let mut market_messages = handle.subscription_receiver.resubscribe();
     let (work_tx, mut work_rx) = mpsc::channel::<SubscriptionWork>(64);
     loop {
@@ -485,20 +578,20 @@ async fn run_connected_session(
             completed = work_rx.recv() => {
                 let Some(completed) = completed else { return SessionExit::ClientClosed };
                 match completed {
-                    SubscriptionWork::Subscribed { symbol_id, symbol, exchange, response, result } => {
+                    SubscriptionWork::Subscribed { client_id, symbol_id, symbol, exchange, response, result } => {
                         match result {
                             Ok(snapshot) => {
                                 snapshots.insert((symbol.clone(), exchange.clone()), snapshot.clone());
-                                subscriptions.insert(symbol_id, (symbol, exchange));
+                                subscriptions.insert((client_id, symbol_id), (symbol, exchange));
                                 let _ = response.send(Ok(snapshot));
                             }
                             Err(error) => { let _ = response.send(Err(error)); }
                         }
                     }
-                    SubscriptionWork::DepthSubscribed { symbol_id, response, result } => {
+                    SubscriptionWork::DepthSubscribed { client_id, symbol_id, response, result } => {
                         match result {
                             Ok((subscription, levels)) => {
-                                depth.insert(symbol_id, subscription);
+                                depth.insert((client_id, symbol_id), subscription);
                                 let _ = response.send(Ok(levels));
                             }
                             Err(error) => { let _ = response.send(Err(error)); }
@@ -506,24 +599,82 @@ async fn run_connected_session(
                     }
                 }
             }
-            command = commands.recv() => {
-                let Some(command) = command else { return SessionExit::ClientClosed };
+            msg = inbox.recv() => {
+                let Some(msg) = msg else { return SessionExit::ClientClosed };
+                let (client_id, command) = match msg {
+                    SupervisorMsg::Register { client_id, events } => {
+                        let _ = events.try_send(MarketEvent::FeedStatus { available: true });
+                        clients.insert(client_id, events);
+                        continue;
+                    }
+                    SupervisorMsg::Disconnect { client_id } => {
+                        clients.remove(&client_id);
+                        let removed_subs: Vec<_> = subscriptions
+                            .iter()
+                            .filter(|(key, _)| key.0 == client_id)
+                            .map(|(&key, val)| (key, val.clone()))
+                            .collect();
+                        for (key, (symbol, exchange)) in removed_subs {
+                            subscriptions.remove(&key);
+                            let still_used = subscriptions.values().any(|(s, e)| {
+                                s.eq_ignore_ascii_case(&symbol) && e.eq_ignore_ascii_case(&exchange)
+                            });
+                            if !still_used {
+                                snapshots.remove(&(symbol.clone(), exchange.clone()));
+                                let handle = Arc::clone(&handle);
+                                tokio::spawn(async move {
+                                    let _ = unsubscribe(&handle, &symbol, &exchange).await;
+                                });
+                            }
+                        }
+                        let removed_depth: Vec<_> = depth
+                            .iter()
+                            .filter(|(key, _)| key.0 == client_id)
+                            .map(|(&key, sub)| (key, (sub.symbol.clone(), sub.exchange.clone())))
+                            .collect();
+                        for (key, (symbol, exchange)) in removed_depth {
+                            depth.remove(&key);
+                            let still_used = depth.values().any(|sub| {
+                                sub.symbol.eq_ignore_ascii_case(&symbol)
+                                    && sub.exchange.eq_ignore_ascii_case(&exchange)
+                            });
+                            if !still_used {
+                                let handle = Arc::clone(&handle);
+                                tokio::spawn(async move {
+                                    let _ = unsubscribe_depth(&handle, &symbol, &exchange).await;
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    SupervisorMsg::Command { client_id, command } => (client_id, command),
+                };
                 match command {
                     MarketCommand::LoadCatalog {
                         preferred_underlying,
                         response,
                     } => {
-                        let result = match catalog_cache.catalog() {
-                            Some(catalog) => Ok(catalog),
-                            None => load_catalog(&handle, catalog_cache, &preferred_underlying).await.map(|catalog| {
-                                catalog_cache.store_catalog(catalog.clone());
-                                catalog
-                            }),
-                        };
-                        let _ = response.send(result);
+                        let handle = Arc::clone(&handle);
+                        let catalog_cache = catalog_cache.clone();
+                        tokio::spawn(async move {
+                            let result = match catalog_cache.catalog() {
+                                Some(catalog) => Ok(catalog),
+                                None => load_catalog(&handle, &catalog_cache, &preferred_underlying)
+                                    .await
+                                    .map(|catalog| {
+                                        catalog_cache.store_catalog(catalog.clone());
+                                        catalog
+                                    }),
+                            };
+                            let _ = response.send(result);
+                        });
                     }
                     MarketCommand::ListCatalogExchanges { response } => {
-                        let _ = response.send(list_catalog_exchanges(&handle, user).await);
+                        let handle = Arc::clone(&handle);
+                        let user = user.to_owned();
+                        tokio::spawn(async move {
+                            let _ = response.send(list_catalog_exchanges(&handle, &user).await);
+                        });
                     }
                     MarketCommand::SearchCatalog {
                         search_text,
@@ -531,32 +682,90 @@ async fn run_connected_session(
                         search_type,
                         response,
                     } => {
-                        let _ = response.send(
-                            search_catalog(&handle, catalog_cache, user, &search_text, &exchange, search_type).await,
-                        );
+                        let handle = Arc::clone(&handle);
+                        let catalog_cache = catalog_cache.clone();
+                        let user = user.to_owned();
+                        tokio::spawn(async move {
+                            let _ = response.send(
+                                search_catalog(
+                                    &handle,
+                                    &catalog_cache,
+                                    &user,
+                                    &search_text,
+                                    &exchange,
+                                    search_type,
+                                )
+                                .await,
+                            );
+                        });
                     }
                     MarketCommand::EnumerateCatalog { exchange, underlying, roots_only, response } => {
-                        let _ = response.send(enumerate_catalog(&handle, catalog_cache, user, &exchange, &underlying, roots_only).await);
+                        let handle = Arc::clone(&handle);
+                        let catalog_cache = catalog_cache.clone();
+                        let user = user.to_owned();
+                        tokio::spawn(async move {
+                            let _ = response.send(
+                                enumerate_catalog(
+                                    &handle,
+                                    &catalog_cache,
+                                    &user,
+                                    &exchange,
+                                    &underlying,
+                                    roots_only,
+                                )
+                                .await,
+                            );
+                        });
+                    }
+                    MarketCommand::FrontMonthCatalog {
+                        exchange,
+                        underlying,
+                        response,
+                    } => {
+                        let handle = Arc::clone(&handle);
+                        let catalog_cache = catalog_cache.clone();
+                        tokio::spawn(async move {
+                            let _ = response.send(
+                                front_month_catalog(&handle, &catalog_cache, &exchange, &underlying)
+                                    .await,
+                            );
+                        });
                     }
                     MarketCommand::ResolveCatalogInstrument {
                         symbol,
                         exchange,
                         response,
                     } => {
-                        let _ = response.send(
-                            resolve_cached_instrument(&handle, catalog_cache, &symbol, &exchange).await,
-                        );
+                        let handle = Arc::clone(&handle);
+                        let catalog_cache = catalog_cache.clone();
+                        tokio::spawn(async move {
+                            let _ = response.send(
+                                resolve_cached_instrument(&handle, &catalog_cache, &symbol, &exchange)
+                                    .await,
+                            );
+                        });
                     }
                     MarketCommand::Subscribe { symbol_id, symbol, exchange, response } => {
-                        if let Err(error) = validate_subscription(subscriptions, symbol_id, &symbol, &exchange) {
+                        if let Err(error) = validate_client_subscription(subscriptions, client_id, symbol_id, &symbol, &exchange) {
                             let _ = response.send(Err(error));
                         } else {
+                            let needs_upstream = !subscriptions.values().any(|(s, e)| {
+                                s.eq_ignore_ascii_case(&symbol) && e.eq_ignore_ascii_case(&exchange)
+                            });
+                            if !needs_upstream {
+                                if let Some(snapshot) = snapshots.get(&(symbol.clone(), exchange.clone())) {
+                                    subscriptions.insert((client_id, symbol_id), (symbol, exchange));
+                                    let _ = response.send(Ok(snapshot.clone()));
+                                    continue;
+                                }
+                            }
                             let handle = Arc::clone(&handle);
                             let work = work_tx.clone();
                             tokio::spawn(async move {
                                 let result = capture_market_snapshot(&handle, &symbol, &exchange, false).await;
                                 let _ = work
                                     .send(SubscriptionWork::Subscribed {
+                                        client_id,
                                         symbol_id,
                                         symbol,
                                         exchange,
@@ -573,20 +782,36 @@ async fn run_connected_session(
                             if let Some(snapshot) = snapshots.get(&(symbol.clone(), exchange.clone())) {
                                 Ok(snapshot.clone())
                             } else { Ok(MarketSnapshot::default()) }
-                        } else { capture_market_snapshot(&handle, &symbol, &exchange, true).await };
+                        } else {
+                            let handle = Arc::clone(&handle);
+                            tokio::spawn(async move {
+                                let _ = response.send(capture_market_snapshot(&handle, &symbol, &exchange, true).await);
+                            });
+                            continue;
+                        };
                         let _ = response.send(result);
                     }
                     MarketCommand::DepthSnapshot { symbol, exchange, tick_size, max_levels, response } => {
                         // DBO snapshot is a request, not a streaming subscription.
-                        let result = create_depth_subscription(&handle, 0, symbol, exchange, tick_size, max_levels, false)
-                            .await.map(|(_, levels)| levels);
-                        let _ = response.send(result);
+                        let handle = Arc::clone(&handle);
+                        tokio::spawn(async move {
+                            let result = create_depth_subscription(&handle, 0, symbol, exchange, tick_size, max_levels, false)
+                                .await.map(|(_, levels)| levels);
+                            let _ = response.send(result);
+                        });
                     }
                     MarketCommand::Unsubscribe { symbol_id, response } => {
-                        let result = match subscriptions.remove(&symbol_id) {
+                        let result = match subscriptions.remove(&(client_id, symbol_id)) {
                             Some((symbol, exchange)) => {
-                                snapshots.remove(&(symbol.clone(), exchange.clone()));
-                                unsubscribe(&handle, &symbol, &exchange).await
+                                let still_used = subscriptions.values().any(|(s, e)| {
+                                    s.eq_ignore_ascii_case(&symbol) && e.eq_ignore_ascii_case(&exchange)
+                                });
+                                if still_used {
+                                    Ok(())
+                                } else {
+                                    snapshots.remove(&(symbol.clone(), exchange.clone()));
+                                    unsubscribe(&handle, &symbol, &exchange).await
+                                }
                             }
                             None => Err(format!("SymbolID {symbol_id} is not subscribed")),
                         };
@@ -600,7 +825,7 @@ async fn run_connected_session(
                         max_levels,
                         response,
                     } => {
-                        if depth.contains_key(&symbol_id) {
+                        if depth.contains_key(&(client_id, symbol_id)) {
                             let _ = response.send(Err(format!(
                                 "SymbolID {symbol_id} already has a depth subscription"
                             )));
@@ -623,6 +848,7 @@ async fn run_connected_session(
                                 .await;
                                 let _ = work
                                     .send(SubscriptionWork::DepthSubscribed {
+                                        client_id,
                                         symbol_id,
                                         response,
                                         result,
@@ -632,7 +858,7 @@ async fn run_connected_session(
                         }
                     }
                     MarketCommand::UnsubscribeDepth { symbol_id, response } => {
-                        let result = match depth.remove(&symbol_id) {
+                        let result = match depth.remove(&(client_id, symbol_id)) {
                             Some(subscription) => {
                                 let still_used = depth.values().any(|candidate| {
                                     candidate.symbol == subscription.symbol
@@ -665,23 +891,23 @@ async fn run_connected_session(
                             if subscriptions.values().any(|(s,e)| s == symbol && e == exchange) {
                                 let snapshot = snapshots.entry((symbol.to_owned(), exchange.to_owned())).or_default();
                                 snapshot.apply(&response.message);
-                                for (&symbol_id, _) in subscriptions.iter().filter(|(_, (s,e))| s == symbol && e == exchange) {
+                                for (&(client_id, symbol_id), _) in subscriptions.iter().filter(|(_, (s,e))| s == symbol && e == exchange) {
                                     match &response.message {
                                         RithmicMessage::TradeStatistics(_) | RithmicMessage::OpenInterest(_) | RithmicMessage::EndOfDayPrices(_) => {
-                                            let _ = events.send(MarketEvent::Snapshot {symbol_id, snapshot: snapshot.clone()}).await;
+                                            send_client_event(clients, client_id, MarketEvent::Snapshot {symbol_id, snapshot: snapshot.clone()}).await;
                                         }
                                         RithmicMessage::LastTrade(v) if v.volume.is_some() || v.clear_bits.unwrap_or(0) & 8 != 0 => {
-                                            let _ = events.send(MarketEvent::SessionVolume {symbol_id, volume: snapshot.volume.unwrap_or(f64::MAX)}).await;
+                                            send_client_event(clients, client_id, MarketEvent::SessionVolume {symbol_id, volume: snapshot.volume.unwrap_or(f64::MAX)}).await;
                                         }
                                         RithmicMessage::BestBidOffer(v) if v.bid_price.is_none() || v.ask_price.is_none() || v.clear_bits.unwrap_or(0) != 0 => {
-                                            let _ = events.send(MarketEvent::Snapshot {symbol_id, snapshot: snapshot.clone()}).await;
+                                            send_client_event(clients, client_id, MarketEvent::Snapshot {symbol_id, snapshot: snapshot.clone()}).await;
                                         }
                                         _ => {}
                                     }
                                 }
                             }
                         }
-                        forward_response(&handle, subscriptions, depth, response, events).await
+                        forward_response(&handle, subscriptions, depth, response, clients).await
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         return SessionExit::ConnectionLost(format!(
@@ -732,6 +958,21 @@ async fn list_catalog_exchanges(
     handle: &RithmicTickerPlantHandle,
     user: &str,
 ) -> Result<Vec<String>, String> {
+    let lookup = NEXT_CATALOG_LOOKUP.fetch_add(1, Ordering::Relaxed);
+    let stage = CatalogStage::start(lookup, "exchange_permissions", "", "");
+    let result = fetch_exchange_permissions(handle, user).await;
+    stage.finish(match &result {
+        Ok(exchanges) if exchanges.is_empty() => "empty",
+        Ok(_) => "ok",
+        Err(_) => "failed",
+    });
+    result
+}
+
+async fn fetch_exchange_permissions(
+    handle: &RithmicTickerPlantHandle,
+    user: &str,
+) -> Result<Vec<String>, String> {
     let responses = handle
         .list_exchange_permissions(user)
         .await
@@ -750,6 +991,44 @@ async fn list_catalog_exchanges(
     exchanges.sort_unstable();
     exchanges.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
     Ok(exchanges)
+}
+
+struct CatalogStage<'a> {
+    lookup: u64,
+    stage: &'static str,
+    symbol: &'a str,
+    exchange: &'a str,
+    started: Instant,
+}
+
+impl<'a> CatalogStage<'a> {
+    fn start(lookup: u64, stage: &'static str, symbol: &'a str, exchange: &'a str) -> Self {
+        let request = Self {
+            lookup,
+            stage,
+            symbol,
+            exchange,
+            started: Instant::now(),
+        };
+        request.log("started", 0);
+        request
+    }
+
+    fn finish(self, outcome: &str) {
+        self.log(outcome, self.started.elapsed().as_millis() as u64);
+    }
+
+    fn log(&self, outcome: &str, elapsed_ms: u64) {
+        let event = serde_json::json!({
+            "lookup": self.lookup,
+            "stage": self.stage,
+            "outcome": outcome,
+            "elapsed_ms": elapsed_ms,
+            "symbol": self.symbol,
+            "exchange": self.exchange,
+        });
+        eprintln!("[CatalogStage] {event}");
+    }
 }
 
 async fn load_catalog(
@@ -884,11 +1163,129 @@ async fn search_catalog(
     keys.sort_unstable();
     keys.dedup();
 
+    resolve_catalog_instruments(handle, catalog_cache, keys).await
+}
+
+const CATALOG_RESOLVE_CONCURRENCY: usize = 16;
+
+async fn resolve_catalog_instruments(
+    handle: &RithmicTickerPlantHandle,
+    catalog_cache: &CatalogCache,
+    keys: Vec<(String, String)>,
+) -> Result<Vec<MarketInstrument>, String> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut instruments = Vec::with_capacity(keys.len());
-    for (symbol, exchange) in keys {
-        instruments.push(resolve_cached_instrument(handle, catalog_cache, &symbol, &exchange).await?);
+    let mut first_error = None;
+    let mut results = stream::iter(keys.into_iter().map(|(symbol, exchange)| async move {
+        resolve_cached_instrument(handle, catalog_cache, &symbol, &exchange).await
+    }))
+    .buffer_unordered(CATALOG_RESOLVE_CONCURRENCY);
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(instrument) => instruments.push(instrument),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if instruments.is_empty() {
+        if let Some(error) = first_error {
+            return Err(error);
+        }
     }
     Ok(instruments)
+}
+
+fn instrument_from_underlying_item(
+    item: &ResponseGetInstrumentByUnderlying,
+    fallback_exchange: &str,
+    fallback_underlying: &str,
+) -> Option<MarketInstrument> {
+    let symbol = item.symbol.as_deref().filter(|s| !s.is_empty())?;
+    let exchange = item
+        .exchange
+        .as_deref()
+        .filter(|e| !e.is_empty())
+        .unwrap_or(fallback_exchange);
+    if exchange.is_empty() {
+        return None;
+    }
+    let mut info = InstrumentInfo::default();
+    info.symbol = symbol.to_owned();
+    info.exchange = exchange.to_owned();
+    info.exchange_symbol = item.exchange_symbol.clone();
+    info.name = item.symbol_name.clone();
+    info.product_code = item
+        .product_code
+        .clone()
+        .filter(|value| !value.is_empty())
+        .or_else(|| (!fallback_underlying.is_empty()).then(|| fallback_underlying.to_owned()));
+    info.instrument_type = item.instrument_type.clone();
+    info.underlying = item.underlying_symbol.clone();
+    info.currency = item.currency.clone();
+    info.expiration_date = item.expiration_date.clone();
+    info.tick_size = item.min_qprice_change;
+    info.point_value = item.single_point_value;
+    instrument_from_rithmic(info).ok()
+}
+
+async fn front_month_catalog(
+    handle: &RithmicTickerPlantHandle,
+    catalog_cache: &CatalogCache,
+    exchange: &str,
+    underlying: &str,
+) -> Result<Vec<MarketInstrument>, String> {
+    let lookup = NEXT_CATALOG_LOOKUP.fetch_add(1, Ordering::Relaxed);
+    let stage = CatalogStage::start(lookup, "front_month", underlying, exchange);
+    if let Some(cached) = catalog_cache.get_front_month(underlying, exchange) {
+        stage.finish("cached");
+        return Ok(vec![cached]);
+    }
+    let front = match handle
+        .get_front_month_contract(underlying, exchange, false)
+        .await
+    {
+        Ok(front) => front,
+        Err(error) => {
+            stage.finish("failed");
+            return Err(error.to_string());
+        }
+    };
+    if let Some(error) = front.error {
+        stage.finish("failed");
+        return Err(error.to_string());
+    }
+    let RithmicMessage::ResponseFrontMonthContract(front) = front.message else {
+        stage.finish("empty");
+        return Ok(Vec::new());
+    };
+    let symbol = front.trading_symbol.or(front.symbol).unwrap_or_default();
+    let trading_exchange = front
+        .trading_exchange
+        .or(front.exchange)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| exchange.to_owned());
+    if symbol.is_empty() || trading_exchange.is_empty() {
+        stage.finish("empty");
+        return Ok(Vec::new());
+    }
+    stage.finish("ok");
+    let stage = CatalogStage::start(lookup, "contract_details", &symbol, &trading_exchange);
+    if let Some(cached) = catalog_cache.get_instrument(&symbol, &trading_exchange) {
+        stage.finish("cached");
+        catalog_cache.insert_front_month(underlying, exchange, &cached);
+        return Ok(vec![cached]);
+    }
+    let result = resolve_catalog_instrument(handle, &symbol, &trading_exchange).await;
+    stage.finish(if result.is_ok() { "ok" } else { "failed" });
+    let instrument = result?;
+    catalog_cache.insert_instrument(&symbol, &trading_exchange, &instrument);
+    catalog_cache.insert_front_month(underlying, exchange, &instrument);
+    Ok(vec![instrument])
 }
 
 async fn enumerate_catalog(
@@ -933,6 +1330,7 @@ async fn enumerate_catalog(
     products.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     let mut instruments = Vec::new();
     let mut keys = HashSet::new();
+    let mut unresolved = Vec::new();
     for (product, exchange, description) in products {
         if roots_only {
             instruments.push(MarketInstrument {
@@ -966,14 +1364,39 @@ async fn enumerate_catalog(
                 {
                     continue;
                 }
-                if let Some(symbol) = item.symbol.filter(|s| !s.is_empty()) {
-                    let exchange = item.exchange.unwrap_or_else(|| exchange.clone());
-                    if keys.insert((symbol.clone(), exchange.clone())) {
-                        instruments
-                            .push(resolve_cached_instrument(handle, catalog_cache, &symbol, &exchange).await?);
-                    }
+                let Some(symbol) = item.symbol.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if symbol.contains('-') || symbol.contains(':') || symbol.contains(' ') {
+                    continue;
+                }
+                let item_exchange = item
+                    .exchange
+                    .as_deref()
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or(&exchange);
+                if !keys.insert((symbol.to_owned(), item_exchange.to_owned())) {
+                    continue;
+                }
+                if let Some(cached) = catalog_cache.get_instrument(symbol, item_exchange) {
+                    instruments.push(cached);
+                } else if let Some(instrument) =
+                    instrument_from_underlying_item(&item, &exchange, &product)
+                {
+                    catalog_cache.insert_instrument(symbol, item_exchange, &instrument);
+                    instruments.push(instrument);
+                } else {
+                    unresolved.push((symbol.to_owned(), item_exchange.to_owned()));
                 }
             }
+        }
+    }
+    if !unresolved.is_empty() {
+        let had_instruments = !instruments.is_empty();
+        match resolve_catalog_instruments(handle, catalog_cache, unresolved).await {
+            Ok(resolved) => instruments.extend(resolved),
+            Err(error) if !had_instruments => return Err(error),
+            Err(_) => {}
         }
     }
     instruments.sort_by(|a, b| {
@@ -1075,8 +1498,8 @@ fn instrument_from_rithmic(info: InstrumentInfo) -> Result<MarketInstrument, Str
 /// terminal requests depth again.
 async fn restore_subscriptions(
     handle: &RithmicTickerPlantHandle,
-    subscriptions: &HashMap<u32, (String, String)>,
-    depth: &mut HashMap<u32, DepthSubscription>,
+    subscriptions: &HashMap<(u64, u32), (String, String)>,
+    depth: &mut HashMap<(u64, u32), DepthSubscription>,
 ) -> Result<Vec<String>, String> {
     let unique: HashSet<_> = subscriptions.values().cloned().collect();
     for (symbol, exchange) in unique {
@@ -1461,18 +1884,20 @@ async fn unsubscribe(
     first_error.map_or(Ok(()), Err)
 }
 
-fn validate_subscription(
-    subscriptions: &HashMap<u32, (String, String)>,
+fn validate_client_subscription(
+    subscriptions: &HashMap<(u64, u32), (String, String)>,
+    client_id: u64,
     symbol_id: u32,
     symbol: &str,
     exchange: &str,
 ) -> Result<(), String> {
-    if subscriptions.contains_key(&symbol_id) {
+    if subscriptions.contains_key(&(client_id, symbol_id)) {
         return Err(format!("SymbolID {symbol_id} is already subscribed"));
     }
     if subscriptions
-        .values()
-        .any(|(s, e)| s.eq_ignore_ascii_case(symbol) && e.eq_ignore_ascii_case(exchange))
+        .iter()
+        .filter(|(key, _)| key.0 == client_id)
+        .any(|(_, (s, e))| s.eq_ignore_ascii_case(symbol) && e.eq_ignore_ascii_case(exchange))
     {
         return Err("Symbol/Exchange already has a different SymbolID".to_owned());
     }
@@ -1547,15 +1972,15 @@ async fn capture_market_snapshot(
 
 async fn forward_response(
     handle: &RithmicTickerPlantHandle,
-    subscriptions: &HashMap<u32, (String, String)>,
-    depth: &mut HashMap<u32, DepthSubscription>,
+    subscriptions: &HashMap<(u64, u32), (String, String)>,
+    depth: &mut HashMap<(u64, u32), DepthSubscription>,
     response: RithmicResponse,
-    events: &mpsc::Sender<MarketEvent>,
+    clients: &HashMap<u64, mpsc::Sender<MarketEvent>>,
 ) {
     if let Some(error) = response.error {
         let error = error.to_string();
         if !error.trim().is_empty() {
-            let _ = events.send(MarketEvent::FeedError(error)).await;
+            broadcast_all(clients, MarketEvent::FeedError(error)).await;
         }
         return;
     }
@@ -1579,22 +2004,25 @@ async fn forward_response(
                 Some(2) => 1, // Rithmic sell aggressor traded at the bid
                 _ => 0,
             };
-            for (&symbol_id, _) in subscriptions
+            for (&(client_id, symbol_id), _) in subscriptions
                 .iter()
                 .filter(|(_, (sub_symbol, sub_exchange))| {
                     sub_symbol == symbol && sub_exchange == exchange
                 })
             {
-                let _ = events
-                    .send(MarketEvent::LastTrade {
+                send_client_event(
+                    clients,
+                    client_id,
+                    MarketEvent::LastTrade {
                         symbol_id,
                         price,
                         volume: size as f64,
                         datetime_us,
                         at_bid_or_ask,
                         is_snapshot: trade.is_snapshot.unwrap_or(false),
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
         }
         RithmicMessage::BestBidOffer(quote) => {
@@ -1609,22 +2037,25 @@ async fn forward_response(
             let symbol = quote.symbol.as_deref().unwrap_or_default();
             let exchange = quote.exchange.as_deref().unwrap_or_default();
             let datetime_us = timestamp_us(quote.ssboe, quote.usecs, None);
-            for (&symbol_id, _) in subscriptions
+            for (&(client_id, symbol_id), _) in subscriptions
                 .iter()
                 .filter(|(_, (sub_symbol, sub_exchange))| {
                     sub_symbol == symbol && sub_exchange == exchange
                 })
             {
-                let _ = events
-                    .send(MarketEvent::BestBidAsk {
+                send_client_event(
+                    clients,
+                    client_id,
+                    MarketEvent::BestBidAsk {
                         symbol_id,
                         bid_price,
                         bid_quantity: bid_size.max(0) as f64,
                         ask_price,
                         ask_quantity: ask_size.max(0) as f64,
                         datetime_us,
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
         }
         RithmicMessage::DepthByOrder(update) => {
@@ -1635,15 +2066,16 @@ async fn forward_response(
                 .filter(|(_, subscription)| {
                     subscription.symbol == symbol && subscription.exchange == exchange
                 })
-                .map(|(&symbol_id, _)| symbol_id)
+                .map(|(&key, _)| key)
                 .collect();
             let datetime_us = timestamp_us(
                 update.source_ssboe.or(update.ssboe),
                 update.source_usecs.or(update.usecs),
                 update.source_nsecs,
             );
-            for symbol_id in matching_ids {
-                let Some(subscription) = depth.get_mut(&symbol_id) else {
+            for key in matching_ids {
+                let client_id = key.0;
+                let Some(subscription) = depth.get_mut(&key) else {
                     continue;
                 };
                 let applied = parse_depth_updates(&update).and_then(|updates| {
@@ -1661,19 +2093,28 @@ async fn forward_response(
                                     "DBO book remained crossed for {} updates; rebuilding one snapshot",
                                     subscription.crossed_updates
                                 );
-                                let _ = events.send(MarketEvent::FeedError(reason)).await;
+                                send_client_event(clients, client_id, MarketEvent::FeedError(reason))
+                                    .await;
                                 match refresh_depth_snapshot(handle, subscription).await {
                                     Ok(()) => {
                                         sync_published_depth(subscription);
-                                        emit_depth_snapshot(subscription, events, datetime_us)
-                                            .await;
+                                        emit_depth_snapshot(
+                                            client_id,
+                                            subscription,
+                                            clients,
+                                            datetime_us,
+                                        )
+                                        .await;
                                     }
                                     Err(snapshot_error) => {
-                                        let _ = events
-                                            .send(MarketEvent::FeedError(format!(
+                                        send_client_event(
+                                            clients,
+                                            client_id,
+                                            MarketEvent::FeedError(format!(
                                                 "DBO snapshot rebuild failed: {snapshot_error}"
-                                            )))
-                                            .await;
+                                            )),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -1681,14 +2122,17 @@ async fn forward_response(
                         };
                         let count = changes.len();
                         for (index, change) in changes.into_iter().enumerate() {
-                            let _ = events
-                                .send(MarketEvent::DepthUpdate {
+                            send_client_event(
+                                clients,
+                                client_id,
+                                MarketEvent::DepthUpdate {
                                     symbol_id: subscription.symbol_id,
                                     update: change,
                                     datetime_us,
                                     is_final: index + 1 == count,
-                                })
-                                .await;
+                                },
+                            )
+                            .await;
                         }
                     }
                     Err(error) => {
@@ -1701,18 +2145,22 @@ async fn forward_response(
                             update.depth_price.len(),
                             update.depth_size.len(),
                         );
-                        let _ = events.send(MarketEvent::FeedError(reason)).await;
+                        send_client_event(clients, client_id, MarketEvent::FeedError(reason)).await;
                         match refresh_depth_snapshot(handle, subscription).await {
                             Ok(()) => {
                                 sync_published_depth(subscription);
-                                emit_depth_snapshot(subscription, events, datetime_us).await;
+                                emit_depth_snapshot(client_id, subscription, clients, datetime_us)
+                                    .await;
                             }
                             Err(snapshot_error) => {
-                                let _ = events
-                                    .send(MarketEvent::FeedError(format!(
+                                send_client_event(
+                                    clients,
+                                    client_id,
+                                    MarketEvent::FeedError(format!(
                                         "DBO snapshot rebuild failed: {snapshot_error}"
-                                    )))
-                                    .await;
+                                    )),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1724,22 +2172,26 @@ async fn forward_response(
 }
 
 async fn emit_depth_snapshot(
+    client_id: u64,
     subscription: &DepthSubscription,
-    events: &mpsc::Sender<MarketEvent>,
+    clients: &HashMap<u64, mpsc::Sender<MarketEvent>>,
     datetime_us: i64,
 ) {
     let levels = depth_levels(subscription);
     let count = levels.len();
     for (index, level) in levels.into_iter().enumerate() {
-        let _ = events
-            .send(MarketEvent::DepthSnapshotLevel {
+        send_client_event(
+            clients,
+            client_id,
+            MarketEvent::DepthSnapshotLevel {
                 symbol_id: subscription.symbol_id,
                 level,
                 datetime_us,
                 is_first: index == 0,
                 is_last: index + 1 == count,
-            })
-            .await;
+            },
+        )
+        .await;
     }
 }
 
@@ -1830,12 +2282,14 @@ mod tests {
 
     #[test]
     fn symbol_subscription_cannot_change_ids_until_unsubscribed() {
-        let mut subscriptions = HashMap::from([(7, ("ESU6".to_owned(), "CME".to_owned()))]);
-        assert!(validate_subscription(&subscriptions, 8, "ESU6", "CME").is_err());
-        assert!(validate_subscription(&subscriptions, 7, "NQU6", "CME").is_err());
-        assert!(validate_subscription(&subscriptions, 8, "NQU6", "CME").is_ok());
-        subscriptions.remove(&7);
-        assert!(validate_subscription(&subscriptions, 8, "ESU6", "CME").is_ok());
+        let mut subscriptions =
+            HashMap::from([((1_u64, 7_u32), ("ESU6".to_owned(), "CME".to_owned()))]);
+        assert!(validate_client_subscription(&subscriptions, 1, 8, "ESU6", "CME").is_err());
+        assert!(validate_client_subscription(&subscriptions, 1, 7, "NQU6", "CME").is_err());
+        assert!(validate_client_subscription(&subscriptions, 1, 8, "NQU6", "CME").is_ok());
+        assert!(validate_client_subscription(&subscriptions, 2, 7, "ESU6", "CME").is_ok());
+        subscriptions.remove(&(1, 7));
+        assert!(validate_client_subscription(&subscriptions, 1, 8, "ESU6", "CME").is_ok());
     }
 
     #[test]
@@ -1897,5 +2351,31 @@ mod tests {
             "NQZ6"
         );
         assert!(cache.get_instrument("", "CME").is_none());
+    }
+
+    #[test]
+    fn builds_instrument_directly_from_underlying_response_when_tick_size_present() {
+        let mut item = ResponseGetInstrumentByUnderlying::default();
+        item.symbol = Some("GCZ6".into());
+        item.exchange = Some("COMEX".into());
+        item.symbol_name = Some("Gold Futures".into());
+        item.instrument_type = Some("Future".into());
+        item.min_qprice_change = Some(0.1);
+        item.single_point_value = Some(100.0);
+        item.currency = Some("USD".into());
+
+        let parsed = instrument_from_underlying_item(&item, "COMEX", "GC").unwrap();
+        assert_eq!(parsed.symbol, "GCZ6");
+        assert_eq!(parsed.exchange, "COMEX");
+        assert_eq!(parsed.underlying_symbol, "GC");
+        assert_eq!(parsed.min_price_increment, 0.1);
+        assert_eq!(parsed.contract_size, 100.0);
+
+        item.min_qprice_change = None;
+        assert!(instrument_from_underlying_item(&item, "COMEX", "GC").is_none());
+
+        item.min_qprice_change = Some(0.1);
+        item.instrument_type = Some("Future Option".into());
+        assert!(instrument_from_underlying_item(&item, "COMEX", "GC").is_none());
     }
 }
