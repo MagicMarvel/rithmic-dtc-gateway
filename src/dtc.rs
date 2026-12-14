@@ -9,7 +9,7 @@
 mod audit_tests;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fmt, io,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -318,6 +318,9 @@ pub async fn handle_connection_with_all_services(
         None => (None, None),
     };
     let (history_wire_tx, mut history_wire_rx) = mpsc::channel::<HistoryWireMessage>(64);
+    let (market_response_tx, mut market_response_rx) = mpsc::channel::<(u32, Vec<u8>)>(64);
+    let mut pending_snapshots: HashMap<u32, Vec<MarketEvent>> = HashMap::new();
+    let mut pending_global_events: Vec<MarketEvent> = Vec::new();
     let mut history_request_in_progress = false;
     let mut heartbeat = time::interval(heartbeat_interval);
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -441,10 +444,12 @@ pub async fn handle_connection_with_all_services(
                                 }
                             }
                         } else if frame.message_type == MARKET_DATA_REQUEST {
-                            let response = pump_request(handle_market_data_request(
+                            let response = pump_request(start_market_data_request(
                                 &frame.bytes,
                                 &instrument,
                                 market_commands.as_ref(),
+                                Some(&market_response_tx),
+                                &mut pending_snapshots,
                             ), &mut reader, &mut frames, &mut pending_frames, &mut writer, &mut heartbeat, &mut peer_silence, peer_timeout).await??;
                             if let Some(response) = response {
                                 writer.write_all(&response).await?;
@@ -514,7 +519,19 @@ pub async fn handle_connection_with_all_services(
                     Some(MarketEvent::FeedError(error)) => {
                         eprintln!("[DTC] Rithmic feed warning: {error}");
                     }
-                    Some(event) => writer.write_all(&encode_market_event(event)).await?,
+                    Some(event) => {
+                        if let Some(symbol_id) = market_event_symbol_id(&event) {
+                            if let Some(pending) = pending_snapshots.get_mut(&symbol_id) {
+                                pending.push(event);
+                            } else {
+                                writer.write_all(&encode_market_event(event)).await?;
+                            }
+                        } else if !pending_snapshots.is_empty() {
+                            pending_global_events.push(event);
+                        } else {
+                            writer.write_all(&encode_market_event(event)).await?;
+                        }
+                    }
                     None => market_events = None,
                 }
             }
@@ -529,6 +546,19 @@ pub async fn handle_connection_with_all_services(
             }
             _ = heartbeat.tick() => {
                 writer.write_all(&heartbeat_message()).await?;
+            }
+            Some((symbol_id, response)) = market_response_rx.recv() => {
+                writer.write_all(&response).await?;
+                if let Some(buffered) = pending_snapshots.remove(&symbol_id) {
+                    for event in buffered {
+                        writer.write_all(&encode_market_event(event)).await?;
+                    }
+                }
+                if pending_snapshots.is_empty() && !pending_global_events.is_empty() {
+                    for event in pending_global_events.drain(..) {
+                        writer.write_all(&encode_market_event(event)).await?;
+                    }
+                }
             }
             history_message = history_wire_rx.recv(), if history_request_in_progress => {
                 if let Some(history_message) = history_message {
@@ -2027,10 +2057,34 @@ fn parse_modify_order(bytes: &[u8]) -> Result<ModifyOrderRequest, SessionError> 
     })
 }
 
+fn market_event_symbol_id(event: &MarketEvent) -> Option<u32> {
+    match event {
+        MarketEvent::Snapshot { symbol_id, .. }
+        | MarketEvent::SessionVolume { symbol_id, .. }
+        | MarketEvent::LastTrade { symbol_id, .. }
+        | MarketEvent::BestBidAsk { symbol_id, .. }
+        | MarketEvent::DepthUpdate { symbol_id, .. }
+        | MarketEvent::DepthSnapshotLevel { symbol_id, .. } => Some(*symbol_id),
+        MarketEvent::FeedStatus { .. } | MarketEvent::FeedError(_) => None,
+    }
+}
+
+#[allow(dead_code)]
 async fn handle_market_data_request(
     bytes: &[u8],
     instrument: &Instrument,
     commands: Option<&mpsc::Sender<MarketCommand>>,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    let mut unused = HashMap::new();
+    start_market_data_request(bytes, instrument, commands, None, &mut unused).await
+}
+
+async fn start_market_data_request(
+    bytes: &[u8],
+    instrument: &Instrument,
+    commands: Option<&mpsc::Sender<MarketCommand>>,
+    async_responses: Option<&mpsc::Sender<(u32, Vec<u8>)>>,
+    pending_snapshots: &mut HashMap<u32, Vec<MarketEvent>>,
 ) -> Result<Option<Vec<u8>>, SessionError> {
     require_size(bytes, MARKET_DATA_REQUEST_SIZE, "MARKET_DATA_REQUEST")?;
     let action = read_i32(bytes, 4);
@@ -2042,6 +2096,7 @@ async fn handle_market_data_request(
         )));
     };
     if action == UNSUBSCRIBE {
+        pending_snapshots.remove(&symbol_id);
         let (response, result) = oneshot::channel();
         commands
             .send(MarketCommand::Unsubscribe {
@@ -2061,12 +2116,16 @@ async fn handle_market_data_request(
     }
     let symbol = read_fixed_string(&bytes[12..76])?;
     let exchange = read_fixed_string(&bytes[76..92])?;
-    let resolved =
-        match resolve_requested_instrument(instrument, commands, &symbol, &exchange).await {
-            Ok(item) => item,
-            Err(error) => return Ok(Some(market_data_reject(symbol_id, &error))),
-        };
-    let (response, result) = oneshot::channel();
+    let result = if instrument.matches(&symbol, &exchange) {
+        Ok(instrument.clone())
+    } else {
+        catalog_resolve(Some(commands), &symbol, &exchange).await
+    };
+    let resolved = match result {
+        Ok(item) => item,
+        Err(error) => return Ok(Some(market_data_reject(symbol_id, &error))),
+    };
+    let (response, mut result) = oneshot::channel();
     let command = if action == SNAPSHOT {
         MarketCommand::Snapshot {
             symbol: resolved.symbol,
@@ -2085,6 +2144,27 @@ async fn handle_market_data_request(
         .send(command)
         .await
         .map_err(|_| SessionError::Protocol("Market worker stopped".to_owned()))?;
+    if action == SUBSCRIBE {
+        if let Ok(outcome) = result.try_recv() {
+            return Ok(Some(match outcome {
+                Ok(snapshot) => market_data_snapshot(symbol_id, &snapshot),
+                Err(error) => market_data_reject(symbol_id, &error),
+            }));
+        }
+        if let Some(tx) = async_responses {
+            pending_snapshots.entry(symbol_id).or_default();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let frame = match result.await {
+                    Ok(Ok(snapshot)) => market_data_snapshot(symbol_id, &snapshot),
+                    Ok(Err(error)) => market_data_reject(symbol_id, &error),
+                    Err(_) => market_data_reject(symbol_id, "Market response dropped"),
+                };
+                let _ = tx.send((symbol_id, frame)).await;
+            });
+            return Ok(None);
+        }
+    }
     match result.await {
         Ok(Ok(snapshot)) => Ok(Some(market_data_snapshot(symbol_id, &snapshot))),
         Ok(Err(error)) => Ok(Some(market_data_reject(symbol_id, &error))),
@@ -2209,7 +2289,11 @@ async fn resolve_requested_instrument(
     if configured.matches(symbol, exchange) {
         Ok(configured.clone())
     } else {
-        catalog_resolve(Some(catalog), symbol, exchange).await
+        let resolved = catalog_resolve(Some(catalog), symbol, exchange).await?;
+        if resolved.option.is_some() {
+            return Err("Options are available for market data only".to_owned());
+        }
+        Ok(resolved)
     }
 }
 
@@ -2336,6 +2420,14 @@ async fn handle_symbol_discovery_request(
             let exchange = read_fixed_string(&bytes[40..56])?;
             let security_type = read_i32(bytes, 56);
             let front_month_only = bytes.get(60).copied() == Some(1);
+            if security_type == 7 {
+                return Ok(
+                    match catalog_options(catalog, &underlying, &exchange).await {
+                        Ok(items) => security_definition_responses(request_id, &items),
+                        Err(error) => vec![security_definition_reject(request_id, &error)],
+                    },
+                );
+            }
             if !futures_type_matches(security_type) {
                 return Ok(vec![empty_security_definition_response(request_id)]);
             }
@@ -2529,6 +2621,26 @@ async fn catalog_resolve(
         .map_err(|_| "Rithmic catalog response was dropped".to_owned())?
 }
 
+async fn catalog_options(
+    catalog: Option<&mpsc::Sender<MarketCommand>>,
+    underlying: &str,
+    exchange: &str,
+) -> Result<Vec<Instrument>, String> {
+    let catalog = catalog.ok_or_else(|| "Rithmic catalog is unavailable".to_owned())?;
+    let (response, result) = oneshot::channel();
+    catalog
+        .send(MarketCommand::OptionsCatalog {
+            underlying: underlying.to_owned(),
+            exchange: exchange.to_owned(),
+            response,
+        })
+        .await
+        .map_err(|_| "Rithmic catalog worker stopped".to_owned())?;
+    result
+        .await
+        .map_err(|_| "Rithmic options response was dropped".to_owned())?
+}
+
 fn exchange_list_responses(request_id: i32, exchanges: &[String]) -> Vec<Vec<u8>> {
     if exchanges.is_empty() {
         let mut message = vec![0_u8; EXCHANGE_LIST_RESPONSE_SIZE];
@@ -2586,6 +2698,7 @@ fn add_security_definition_to_catalog(
     if response.len() < SECURITY_DEFINITION_RESPONSE_SIZE
         || u16::from_le_bytes(response[2..4].try_into().expect("validated response size"))
             != SECURITY_DEFINITION_RESPONSE
+        || read_i32(response, 88) != 1
     {
         return false;
     }
@@ -2708,7 +2821,11 @@ fn security_definition_response(request_id: i32, instrument: &Instrument) -> Vec
     put_i32(&mut message, 4, request_id);
     put_fixed_string(&mut message[8..72], &instrument.symbol);
     put_fixed_string(&mut message[72..88], &instrument.exchange);
-    put_i32(&mut message, 88, 1); // SECURITY_TYPE_FUTURES
+    put_i32(
+        &mut message,
+        88,
+        if instrument.option.is_some() { 7 } else { 1 },
+    );
     put_fixed_string(&mut message[92..156], &instrument.description);
     put_f32(&mut message, 156, instrument.min_price_increment);
     put_i32(&mut message, 160, instrument.price_display_format);
@@ -2717,9 +2834,13 @@ fn security_definition_response(request_id: i32, instrument: &Instrument) -> Vec
     put_f32(&mut message, 172, 1.0); // FloatToIntPriceMultiplier
     put_f32(&mut message, 176, 1.0); // IntToFloatPriceDivisor
     put_fixed_string(&mut message[180..212], &instrument.underlying_symbol);
+    if let Some(option) = &instrument.option {
+        put_f32(&mut message, 216, option.strike);
+        message[220] = if option.is_call { 1 } else { 2 };
+    }
     put_u32(&mut message, 228, instrument.expiration_date);
     put_f32(&mut message, 248, 1.0); // IntToFloatQuantityDivisor
-    message[252] = 1; // HasMarketDepthData
+    message[252] = u8::from(instrument.option.is_none()); // HasMarketDepthData
     put_f32(&mut message, 256, 1.0); // DisplayPriceMultiplier
     put_fixed_string(
         &mut message[260..324],
@@ -2731,7 +2852,13 @@ fn security_definition_response(request_id: i32, instrument: &Instrument) -> Vec
     );
     put_fixed_string(&mut message[332..340], &instrument.currency);
     put_f32(&mut message, 340, instrument.contract_size);
-    put_fixed_string(&mut message[368..432], &instrument.underlying_symbol);
+    let product = instrument
+        .option
+        .as_ref()
+        .map_or(instrument.underlying_symbol.as_str(), |option| {
+            option.series.as_str()
+        });
+    put_fixed_string(&mut message[368..432], product);
     message
 }
 
@@ -3558,6 +3685,7 @@ mod tests {
                     currency: "USD".to_owned(),
                     expiration_date: 0,
                     exchange_symbol: String::new(),
+                    option: None,
                 }))
                 .unwrap();
         });
@@ -4093,6 +4221,7 @@ mod tests {
                 | MarketCommand::UnsubscribeDepth { .. }
                 | MarketCommand::ListCatalogExchanges { .. }
                 | MarketCommand::EnumerateCatalog { .. }
+                | MarketCommand::OptionsCatalog { .. }
                 | MarketCommand::FrontMonthCatalog { .. }
                 | MarketCommand::Snapshot { .. }
                 | MarketCommand::DepthSnapshot { .. }

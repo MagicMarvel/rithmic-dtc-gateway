@@ -745,6 +745,26 @@ async fn run_connected_session(
                             );
                         });
                     }
+                    MarketCommand::OptionsCatalog { underlying, exchange, response } => {
+                        let handle = Arc::clone(&handle);
+                        let cache = catalog_cache.clone();
+                        let hint_price = snapshots
+                            .iter()
+                            .find(|((s, e), _)| {
+                                s.eq_ignore_ascii_case(&underlying)
+                                    && e.eq_ignore_ascii_case(&exchange)
+                            })
+                            .and_then(|(_, snap)| {
+                                snap.last.or(snap.bid).or(snap.ask).or(snap.settlement)
+                            });
+                        tokio::spawn(async move {
+                            let result = tokio::time::timeout(
+                                Duration::from_secs(25),
+                                option_catalog(&handle, &cache, &underlying, &exchange, hint_price),
+                            ).await.unwrap_or_else(|_| Err("Rithmic options discovery timed out".into()));
+                            let _ = response.send(result);
+                        });
+                    }
                     MarketCommand::Subscribe { symbol_id, symbol, exchange, response } => {
                         if let Err(error) = validate_client_subscription(subscriptions, client_id, symbol_id, &symbol, &exchange) {
                             let _ = response.send(Err(error));
@@ -1230,7 +1250,365 @@ fn instrument_from_underlying_item(
     info.expiration_date = item.expiration_date.clone();
     info.tick_size = item.min_qprice_change;
     info.point_value = item.single_point_value;
-    instrument_from_rithmic(info).ok()
+    let option = option_contract(
+        item.put_call_indicator.as_deref(),
+        item.strike_price,
+        item.product_code.as_deref(),
+    );
+    instrument_from_rithmic(info, option).ok()
+}
+
+fn option_contract(
+    right: Option<&str>,
+    strike: Option<f64>,
+    product: Option<&str>,
+) -> Option<crate::market_gateway::OptionContract> {
+    let strike = strike? as f32;
+    if !strike.is_finite() || strike <= 0.0 {
+        return None;
+    }
+    let is_call = match right?.trim().to_ascii_uppercase().as_str() {
+        "C" | "CALL" => true,
+        "P" | "PUT" => false,
+        _ => return None,
+    };
+    Some(crate::market_gateway::OptionContract {
+        strike,
+        is_call,
+        series: product.unwrap_or_default().to_owned(),
+    })
+}
+
+fn option_from_underlying_item(
+    item: &ResponseGetInstrumentByUnderlying,
+    future: &MarketInstrument,
+) -> Option<MarketInstrument> {
+    let option = option_contract(
+        item.put_call_indicator.as_deref(),
+        item.strike_price,
+        item.product_code.as_deref(),
+    )?;
+    let symbol = item.symbol.as_deref().filter(|s| !s.is_empty())?;
+    let exchange = item
+        .exchange
+        .as_deref()
+        .filter(|e| !e.is_empty())
+        .unwrap_or(&future.exchange);
+    let mut info = InstrumentInfo::default();
+    info.symbol = symbol.to_owned();
+    info.exchange = exchange.to_owned();
+    info.exchange_symbol = item.exchange_symbol.clone();
+    info.name = item.symbol_name.clone();
+    info.product_code = item
+        .product_code
+        .clone()
+        .filter(|value| !value.is_empty())
+        .or_else(|| Some(future.underlying_symbol.clone()));
+    info.instrument_type = item.instrument_type.clone();
+    info.underlying = item.underlying_symbol.clone();
+    info.currency = item.currency.clone();
+    info.expiration_date = item.expiration_date.clone();
+    info.tick_size = item
+        .min_qprice_change
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .or(Some(f64::from(future.min_price_increment).max(0.01)));
+    info.point_value = item
+        .single_point_value
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .or((future.contract_size > 0.0).then_some(f64::from(future.contract_size)));
+    instrument_from_rithmic(info, Some(option)).ok()
+}
+
+fn option_matches_future(contract: &MarketInstrument, future: &MarketInstrument) -> bool {
+    if contract.option.is_none()
+        || !contract.exchange.eq_ignore_ascii_case(&future.exchange)
+        || contract.expiration_date == 0
+    {
+        return false;
+    }
+    if contract
+        .underlying_symbol
+        .eq_ignore_ascii_case(&future.symbol)
+    {
+        return true;
+    }
+    contract
+        .underlying_symbol
+        .eq_ignore_ascii_case(&future.underlying_symbol)
+        && (future.expiration_date == 0
+            || contract.expiration_date <= future.expiration_date.saturating_add(7 * 86_400))
+}
+
+fn parse_symbol_option_hint(symbol: &str) -> (Option<bool>, Option<f64>) {
+    let trimmed = symbol.trim();
+    let Some((prefix, rest)) = trimmed.rsplit_once(' ') else {
+        return (None, None);
+    };
+    let _ = prefix;
+    let mut chars = rest.chars();
+    let right = match chars.next() {
+        Some('C' | 'c') => Some(true),
+        Some('P' | 'p') => Some(false),
+        _ => return (None, None),
+    };
+    let digits = chars.as_str();
+    let strike = digits.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    (right, strike)
+}
+
+async fn resolve_option_instruments(
+    handle: &RithmicTickerPlantHandle,
+    cache: &CatalogCache,
+    keys: Vec<(String, String, u32)>,
+    future: &MarketInstrument,
+) -> Vec<MarketInstrument> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut instruments = Vec::with_capacity(keys.len());
+    let mut results = stream::iter(keys.into_iter().map(|(symbol, exchange, fallback_exp)| async move {
+        resolve_option_instrument(handle, cache, &symbol, &exchange, future, fallback_exp).await
+    }))
+    .buffer_unordered(CATALOG_RESOLVE_CONCURRENCY);
+    while let Some(result) = results.next().await {
+        if let Ok(instrument) = result {
+            instruments.push(instrument);
+        }
+    }
+    instruments
+}
+
+async fn resolve_option_instrument(
+    handle: &RithmicTickerPlantHandle,
+    cache: &CatalogCache,
+    symbol: &str,
+    exchange: &str,
+    future: &MarketInstrument,
+    fallback_exp: u32,
+) -> Result<MarketInstrument, String> {
+    if let Some(cached) = cache.get_instrument(symbol, exchange) {
+        return Ok(cached);
+    }
+    let response = handle
+        .get_reference_data(symbol, exchange)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(error) = response.error {
+        return Err(error.to_string());
+    }
+    let RithmicMessage::ResponseReferenceData(reference) = response.message else {
+        return Err("Rithmic returned no reference data".to_owned());
+    };
+    let mut info = InstrumentInfo::try_from(&reference).map_err(|error| error.to_string())?;
+    let option = option_contract(
+        reference.put_call_indicator.as_deref(),
+        reference.strike_price,
+        reference.product_code.as_deref(),
+    )
+    .ok_or_else(|| format!("{symbol}.{exchange} is not a futures option"))?;
+    if info.tick_size.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+        info.tick_size = Some(f64::from(future.min_price_increment).max(0.01));
+    }
+    if info.point_value.is_none_or(|v| !v.is_finite() || v <= 0.0) && future.contract_size > 0.0 {
+        info.point_value = Some(f64::from(future.contract_size));
+    }
+    let mut instrument = instrument_from_rithmic(info, Some(option))?;
+    if instrument.expiration_date == 0 {
+        instrument.expiration_date = fallback_exp;
+    }
+    cache.insert_instrument(symbol, exchange, &instrument);
+    Ok(instrument)
+}
+
+async fn option_catalog(
+    handle: &RithmicTickerPlantHandle,
+    cache: &CatalogCache,
+    underlying: &str,
+    exchange: &str,
+    hint_price: Option<f64>,
+) -> Result<Vec<MarketInstrument>, String> {
+    if underlying.is_empty() || exchange.is_empty() {
+        return Err("Both the underlying futures contract and exchange are required".into());
+    }
+    let future = resolve_cached_instrument(handle, cache, underlying, exchange).await?;
+    if future.option.is_some() {
+        return Err("Expected an underlying futures contract".into());
+    }
+    let mut instruments = Vec::new();
+    let mut trace = Vec::new();
+    for key in [&future.symbol, &future.underlying_symbol] {
+        let responses = handle
+            .get_instrument_by_underlying(key, &future.exchange, None)
+            .await;
+        let responses = match responses {
+            Ok(responses) => responses,
+            Err(error) => {
+                trace.push(format!("{key}:e"));
+                if key == &future.symbol && future.symbol != future.underlying_symbol {
+                    continue;
+                }
+                return Err(error.to_string());
+            }
+        };
+        let mut total = 0usize;
+        let mut opt_parsed = 0usize;
+        let mut underlying_mismatch = 0usize;
+        let mut expiry_zero = 0usize;
+        for response in responses {
+            if let Some(error) = response.error {
+                trace.push(format!("{key}:me"));
+                if key == &future.symbol && future.symbol != future.underlying_symbol {
+                    continue;
+                }
+                return Err(error.to_string());
+            }
+            if let RithmicMessage::ResponseGetInstrumentByUnderlying(item) = response.message {
+                total += 1;
+                if let Some(mut contract) = option_from_underlying_item(&item, &future) {
+                    opt_parsed += 1;
+                    if contract.expiration_date == 0 {
+                        expiry_zero += 1;
+                    } else if option_matches_future(&contract, &future) {
+                        contract.underlying_symbol = future.symbol.clone();
+                        cache.insert_instrument(&contract.symbol, &contract.exchange, &contract);
+                        instruments.push(contract);
+                    } else {
+                        underlying_mismatch += 1;
+                    }
+                }
+            }
+        }
+        trace.push(format!("{key}:{total}/{opt_parsed}/{underlying_mismatch}/{expiry_zero}"));
+        if !instruments.is_empty() || future.symbol == future.underlying_symbol {
+            break;
+        }
+    }
+
+    if instruments.is_empty() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let today_start = now_secs.saturating_sub(now_secs % 86_400);
+        let prod_opt = (!future.underlying_symbol.is_empty()).then_some(future.underlying_symbol.as_str());
+        for (tag, text, product) in [
+            ("s0", future.symbol.as_str(), prod_opt),
+            ("s1", future.symbol.as_str(), None),
+            ("s2", "", prod_opt),
+        ] {
+            let responses = handle
+                .search_symbols(
+                    text,
+                    Some(&future.exchange),
+                    product,
+                    Some(request_search_symbols::InstrumentType::FutureOption),
+                    Some(request_search_symbols::Pattern::Contains),
+                )
+                .await;
+            let Ok(responses) = responses else {
+                trace.push(format!("{tag}:err"));
+                continue;
+            };
+            let mut candidates: Vec<(u32, String, String)> = Vec::new();
+            let mut undated: Vec<(String, String)> = Vec::new();
+            let mut raw_count = 0usize;
+            for response in responses {
+                if response.error.is_some() {
+                    continue;
+                }
+                if let RithmicMessage::ResponseSearchSymbols(found) = response.message {
+                    raw_count += 1;
+                    let Some(sym) = found.symbol.filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let exch = found
+                        .exchange
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or_else(|| future.exchange.clone());
+                    let exp = found
+                        .expiration_date
+                        .as_deref()
+                        .and_then(market_data::date_to_unix)
+                        .unwrap_or(0);
+                    if exp == 0 {
+                        undated.push((sym, exch));
+                    } else if exp >= today_start
+                        && (future.expiration_date == 0
+                            || exp <= future.expiration_date.saturating_add(7 * 86_400))
+                    {
+                        candidates.push((exp, sym, exch));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            let mut expiries = Vec::new();
+            for (exp, _, _) in &candidates {
+                if !expiries.contains(exp) {
+                    expiries.push(*exp);
+                    if expiries.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            let keys: Vec<(String, String, u32)> = if !candidates.is_empty() {
+                let mut selected = Vec::new();
+                for &expiry in &expiries {
+                    let series: Vec<_> = candidates
+                        .iter()
+                        .filter(|(exp, _, _)| *exp == expiry)
+                        .collect();
+                    if let Some(price) = hint_price.filter(|p| p.is_finite() && *p > 0.0) {
+                        let mut calls: Vec<(f64, String, String, u32)> = Vec::new();
+                        let mut puts: Vec<(f64, String, String, u32)> = Vec::new();
+                        let mut other: Vec<(String, String, u32)> = Vec::new();
+                        for &(exp, ref sym, ref exch) in series.iter().copied() {
+                            match parse_symbol_option_hint(sym) {
+                                (Some(true), Some(k)) => calls.push(((k - price).abs(), sym.clone(), exch.clone(), exp)),
+                                (Some(false), Some(k)) => puts.push(((k - price).abs(), sym.clone(), exch.clone(), exp)),
+                                _ => other.push((sym.clone(), exch.clone(), exp)),
+                            }
+                        }
+                        if !calls.is_empty() || !puts.is_empty() {
+                            calls.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                            puts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                            selected.extend(calls.into_iter().take(40).map(|(_, s, e, exp)| (s, e, exp)));
+                            selected.extend(puts.into_iter().take(40).map(|(_, s, e, exp)| (s, e, exp)));
+                            selected.extend(other.into_iter().take(20));
+                            continue;
+                        }
+                    }
+                    selected.extend(series.into_iter().take(200).map(|(exp, s, e)| (s.clone(), e.clone(), *exp)));
+                }
+                selected
+            } else {
+                undated.sort_unstable();
+                undated.dedup();
+                undated.into_iter().take(200).map(|(s, e)| (s, e, 0)).collect()
+            };
+            let key_count = keys.len();
+            let resolved = resolve_option_instruments(handle, cache, keys, &future).await;
+            let res_count = resolved.len();
+            for mut contract in resolved {
+                if option_matches_future(&contract, &future) {
+                    contract.underlying_symbol = future.symbol.clone();
+                    cache.insert_instrument(&contract.symbol, &contract.exchange, &contract);
+                    instruments.push(contract);
+                }
+            }
+            trace.push(format!("{tag}:{raw_count}/{key_count}/{res_count}"));
+            if !instruments.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if instruments.is_empty() {
+        return Err(format!("No opt {}: {}", future.symbol, trace.join(" ")));
+    }
+    instruments.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
+    instruments.dedup_by(|a, b| a.symbol == b.symbol);
+    Ok(instruments)
 }
 
 async fn front_month_catalog(
@@ -1345,6 +1723,7 @@ async fn enumerate_catalog(
                 currency: String::new(),
                 expiration_date: 0,
                 exchange_symbol: String::new(),
+                option: None,
             });
             continue;
         }
@@ -1442,14 +1821,23 @@ async fn resolve_catalog_instrument(
         return Err("Rithmic returned no reference data".to_owned());
     };
     let info = InstrumentInfo::try_from(&reference).map_err(|error| error.to_string())?;
-    instrument_from_rithmic(info)
+    let option = option_contract(
+        reference.put_call_indicator.as_deref(),
+        reference.strike_price,
+        reference.product_code.as_deref(),
+    );
+    instrument_from_rithmic(info, option)
 }
 
-fn instrument_from_rithmic(info: InstrumentInfo) -> Result<MarketInstrument, String> {
-    if info
-        .instrument_type
-        .as_deref()
-        .is_some_and(|value| !value.eq_ignore_ascii_case("FUTURE"))
+fn instrument_from_rithmic(
+    info: InstrumentInfo,
+    option: Option<crate::market_gateway::OptionContract>,
+) -> Result<MarketInstrument, String> {
+    if option.is_none()
+        && info
+            .instrument_type
+            .as_deref()
+            .is_some_and(|value| !value.eq_ignore_ascii_case("FUTURE"))
     {
         return Err(format!(
             "{}.{}, type {:?}, is not a futures contract",
@@ -1465,11 +1853,14 @@ fn instrument_from_rithmic(info: InstrumentInfo) -> Result<MarketInstrument, Str
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(0.0);
     let price_display_format = i32::from(info.price_precision());
-    let underlying_symbol = info
-        .product_code
-        .clone()
-        .or_else(|| info.underlying.clone())
-        .unwrap_or_else(|| info.symbol.clone());
+    let underlying_symbol = if option.is_some() {
+        info.underlying.clone()
+    } else {
+        info.product_code
+            .clone()
+            .or_else(|| info.underlying.clone())
+    }
+    .unwrap_or_else(|| info.symbol.clone());
     Ok(MarketInstrument {
         symbol: info.symbol,
         exchange: info.exchange,
@@ -1486,6 +1877,7 @@ fn instrument_from_rithmic(info: InstrumentInfo) -> Result<MarketInstrument, Str
             .and_then(market_data::date_to_unix)
             .unwrap_or(0),
         exchange_symbol: info.exchange_symbol.unwrap_or_default(),
+        option,
     })
 }
 
@@ -2269,7 +2661,7 @@ mod tests {
         info.tick_size = Some(0.25);
         info.expiration_date = Some("2026-09-18".into());
         info.exchange_symbol = Some("EXCHANGE-ESU6".into());
-        let item = instrument_from_rithmic(info).unwrap();
+        let item = instrument_from_rithmic(info, None).unwrap();
         assert_eq!(
             item.expiration_date,
             market_data::date_to_unix("20260918").unwrap()
@@ -2332,11 +2724,14 @@ mod tests {
         info.symbol = "ESZ6".into();
         info.exchange = "CME".into();
         info.tick_size = Some(0.25);
-        let instrument = instrument_from_rithmic(info).unwrap();
+        let instrument = instrument_from_rithmic(info, None).unwrap();
         cache.insert_instrument("esz6", "cme", &instrument);
 
         assert_eq!(
-            cache.get_instrument("ESZ6", "CME").unwrap().min_price_increment,
+            cache
+                .get_instrument("ESZ6", "CME")
+                .unwrap()
+                .min_price_increment,
             0.25
         );
 
@@ -2377,5 +2772,36 @@ mod tests {
         item.min_qprice_change = Some(0.1);
         item.instrument_type = Some("Future Option".into());
         assert!(instrument_from_underlying_item(&item, "COMEX", "GC").is_none());
+    }
+
+    #[test]
+    fn parses_option_symbol_hints_and_matches_future_expiries() {
+        assert_eq!(parse_symbol_option_hint("ESZ6 C7100"), (Some(true), Some(7100.0)));
+        assert_eq!(parse_symbol_option_hint("ESZ6 P7095"), (Some(false), Some(7095.0)));
+        assert_eq!(parse_symbol_option_hint("ESZ6"), (None, None));
+
+        let mut future_info = InstrumentInfo::default();
+        future_info.symbol = "ESZ6".into();
+        future_info.exchange = "CME".into();
+        future_info.product_code = Some("ES".into());
+        future_info.tick_size = Some(0.25);
+        future_info.point_value = Some(50.0);
+        future_info.expiration_date = Some("20261218".into());
+        let future = instrument_from_rithmic(future_info, None).unwrap();
+
+        let mut opt_info = InstrumentInfo::default();
+        opt_info.symbol = "ESZ6 C7100".into();
+        opt_info.exchange = "CME".into();
+        opt_info.underlying = Some("ESZ6".into());
+        opt_info.product_code = Some("ES".into());
+        opt_info.tick_size = Some(f64::from(future.min_price_increment));
+        opt_info.point_value = Some(50.0);
+        opt_info.expiration_date = Some("20261218".into());
+        let option = instrument_from_rithmic(
+            opt_info,
+            option_contract(Some("Call"), Some(7100.0), Some("ES")),
+        )
+        .unwrap();
+        assert!(option_matches_future(&option, &future));
     }
 }

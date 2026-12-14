@@ -608,3 +608,55 @@ fn partial_statistics_and_quotes_merge_and_keep_unknowns_unset() {
         crate::market_data::date_to_unix("20260918")
     );
 }
+#[tokio::test]
+async fn futures_option_discovery_returns_strike_right_and_expiry() {
+    let underlying = Instrument::es("ESZ6", "CME").unwrap();
+    let (commands, mut incoming) = mpsc::channel(1);
+    let worker = tokio::spawn(async move {
+        let Some(MarketCommand::OptionsCatalog {
+            underlying,
+            exchange,
+            response,
+        }) = incoming.recv().await
+        else {
+            panic!("expected option catalog request")
+        };
+        assert_eq!(underlying, "ESZ6");
+        assert_eq!(exchange, "CME");
+        let mut option = Instrument::es("ESZ6 C6000", "CME").unwrap();
+        option.underlying_symbol = underlying;
+        option.expiration_date = 1_798_761_600;
+        option.option = Some(crate::market_gateway::OptionContract {
+            strike: 6000.0,
+            is_call: true,
+            series: "ES".into(),
+        });
+        response.send(Ok(vec![option])).unwrap();
+    });
+    let mut frame = request(60, SYMBOLS_FOR_UNDERLYING_REQUEST);
+    put_i32(&mut frame, 4, 12);
+    put_fixed_string(&mut frame[8..40], "ESZ6");
+    put_fixed_string(&mut frame[40..56], "CME");
+    put_i32(&mut frame, 56, 7);
+    let result = handle_symbol_discovery_request(
+        SYMBOLS_FOR_UNDERLYING_REQUEST,
+        &frame,
+        &underlying,
+        Some(&commands),
+    )
+    .await
+    .unwrap();
+    worker.await.unwrap();
+    assert_eq!(result.len(), 1);
+    let definition = &result[0];
+    assert_eq!(read_i32(definition, 4), 12);
+    assert_eq!(read_i32(definition, 88), 7);
+    assert_eq!(definition[168], 1);
+    assert_eq!(
+        f32::from_le_bytes(definition[216..220].try_into().unwrap()),
+        6000.0
+    );
+    assert_eq!(definition[220], 1);
+    assert_eq!(read_u32(definition, 228), 1_798_761_600);
+    assert_eq!(read_fixed_string(&definition[368..432]).unwrap(), "ES");
+}

@@ -24,6 +24,14 @@ pub struct Instrument {
     pub currency: String,
     pub expiration_date: u32,
     pub exchange_symbol: String,
+    pub option: Option<OptionContract>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionContract {
+    pub strike: f32,
+    pub is_call: bool,
+    pub series: String,
 }
 
 impl Instrument {
@@ -48,6 +56,7 @@ impl Instrument {
             currency: "USD".to_owned(),
             expiration_date: 0,
             exchange_symbol: String::new(),
+            option: None,
         })
     }
 
@@ -128,6 +137,11 @@ pub enum MarketCommand {
         exchange: String,
         underlying: String,
         roots_only: bool,
+        response: oneshot::Sender<Result<Vec<Instrument>, String>>,
+    },
+    OptionsCatalog {
+        underlying: String,
+        exchange: String,
         response: oneshot::Sender<Result<Vec<Instrument>, String>>,
     },
     FrontMonthCatalog {
