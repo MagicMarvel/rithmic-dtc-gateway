@@ -899,6 +899,26 @@ async fn run_connected_session(
                         };
                         let _ = response.send(result);
                     }
+                    MarketCommand::SubscribeMbo { symbol_id, response } => {
+                        let result = match depth.get_mut(&(client_id, symbol_id)) {
+                            Some(subscription) => {
+                                subscription.mbo_enabled = true;
+                                Ok(subscription.book.mbo_snapshot())
+                            }
+                            None => Err(format!("SymbolID {symbol_id} has no depth subscription")),
+                        };
+                        let _ = response.send(result);
+                    }
+                    MarketCommand::UnsubscribeMbo { symbol_id, response } => {
+                        let result = match depth.get_mut(&(client_id, symbol_id)) {
+                            Some(subscription) => {
+                                subscription.mbo_enabled = false;
+                                Ok(())
+                            }
+                            None => Err(format!("SymbolID {symbol_id} has no depth subscription")),
+                        };
+                        let _ = response.send(result);
+                    }
                 }
             }
             response = market_messages.recv() => {
@@ -1953,6 +1973,7 @@ struct DepthSubscription {
     symbol: String,
     exchange: String,
     max_levels: usize,
+    mbo_enabled: bool,
     book: OrderBook,
     published_bids: Vec<DepthLevel>,
     published_asks: Vec<DepthLevel>,
@@ -1982,6 +2003,7 @@ async fn create_depth_subscription(
         symbol,
         exchange,
         max_levels,
+        mbo_enabled: false,
         book: OrderBook::new(tick_size).map_err(|error| error.to_string())?,
         published_bids: Vec::new(),
         published_asks: Vec::new(),
@@ -2471,14 +2493,27 @@ async fn forward_response(
                     continue;
                 };
                 let applied = parse_depth_updates(&update).and_then(|updates| {
-                    subscription.book.apply_batch(
+                    subscription.book.apply_batch_with_mbo(
                         update.sequence_number,
                         updates,
                         subscription.max_levels,
                     )
                 });
                 match applied {
-                    Ok(_) => {
+                    Ok((_, applied_orders)) => {
+                        if subscription.mbo_enabled && !applied_orders.is_empty() {
+                            send_client_event(
+                                clients,
+                                client_id,
+                                MarketEvent::MboBatch {
+                                    symbol_id: subscription.symbol_id,
+                                    orders: applied_orders,
+                                    datetime_us,
+                                    is_snapshot: false,
+                                },
+                            )
+                            .await;
+                        }
                         let Some(changes) = publishable_depth_changes(subscription) else {
                             if subscription.crossed_updates >= 128 {
                                 let reason = format!(
@@ -2581,6 +2616,19 @@ async fn emit_depth_snapshot(
                 datetime_us,
                 is_first: index == 0,
                 is_last: index + 1 == count,
+            },
+        )
+        .await;
+    }
+    if subscription.mbo_enabled {
+        send_client_event(
+            clients,
+            client_id,
+            MarketEvent::MboBatch {
+                symbol_id: subscription.symbol_id,
+                orders: subscription.book.mbo_snapshot(),
+                datetime_us,
+                is_snapshot: true,
             },
         )
         .await;

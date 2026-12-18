@@ -152,20 +152,34 @@ impl OrderBook {
         updates: impl IntoIterator<Item = OrderUpdate>,
         max_levels: usize,
     ) -> Result<Vec<LevelUpdate>, BookError> {
+        self.apply_batch_with_mbo(sequence, updates, max_levels)
+            .map(|(levels, _)| levels)
+    }
+
+    pub fn apply_batch_with_mbo(
+        &mut self,
+        sequence: Option<u64>,
+        updates: impl IntoIterator<Item = OrderUpdate>,
+        max_levels: usize,
+    ) -> Result<(Vec<LevelUpdate>, Vec<OrderUpdate>), BookError> {
         if let (Some(previous), Some(received)) = (self.last_sequence, sequence) {
             // Rithmic may split one logical matching-engine event across several
             // DBO messages that share a sequence number. Only an older sequence is
             // stale; an equal sequence still carries updates that must be applied.
             if received < previous {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
         }
 
         let old_bids = self.levels(Side::Bid, max_levels);
         let old_asks = self.levels(Side::Ask, max_levels);
+        let mut applied_orders = Vec::new();
         for update in updates {
             match update.action {
-                UpdateAction::New => self.insert(update)?,
+                UpdateAction::New => {
+                    self.insert(update.clone())?;
+                    applied_orders.push(update);
+                }
                 UpdateAction::Change => {
                     // Rithmic can emit a full-state CHANGE for an order which was not
                     // present in the point-in-time DBO snapshot. Treat it as an upsert:
@@ -174,13 +188,15 @@ impl OrderBook {
                     if self.orders.contains_key(&update.order_id) {
                         self.remove(&update.order_id)?;
                     }
-                    self.insert(update)?;
+                    self.insert(update.clone())?;
+                    applied_orders.push(update);
                 }
                 UpdateAction::Delete => {
                     // A DELETE for an order absent from the snapshot is already reflected
                     // in this local book. It is safe and idempotent to ignore it.
                     if self.orders.contains_key(&update.order_id) {
                         self.remove(&update.order_id)?;
+                        applied_orders.push(update);
                     }
                 }
             }
@@ -193,7 +209,21 @@ impl OrderBook {
         let new_asks = self.levels(Side::Ask, max_levels);
         let mut changes = diff_levels(&old_bids, &new_bids);
         changes.extend(diff_levels(&old_asks, &new_asks));
-        Ok(changes)
+        Ok((changes, applied_orders))
+    }
+
+    pub fn mbo_snapshot(&self) -> Vec<OrderUpdate> {
+        self.orders
+            .iter()
+            .map(|(order_id, order)| OrderUpdate {
+                action: UpdateAction::New,
+                order_id: order_id.clone(),
+                side: order.side,
+                price: order.price_ticks as f64 * self.tick_size,
+                quantity: order.quantity.clamp(0, i64::from(i32::MAX)) as i32,
+                priority: order.priority,
+            })
+            .collect()
     }
 
     pub fn is_crossed(&self) -> bool {

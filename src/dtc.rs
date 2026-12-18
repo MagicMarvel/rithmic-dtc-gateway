@@ -23,7 +23,7 @@ use tokio::{
 };
 
 use crate::market_data::MarketSnapshot;
-use crate::order_book::{DepthLevel, LevelUpdate};
+use crate::order_book::{DepthLevel, LevelUpdate, OrderUpdate, UpdateAction};
 
 pub const CURRENT_VERSION: i32 = 8;
 pub const BINARY_ENCODING: i32 = 0;
@@ -85,6 +85,16 @@ const PROTECT_POSITION: u16 = 11001;
 const EXIT_POSITION: u16 = 11002;
 const POSITION_ACTION_RESULT: u16 = 11003;
 const TRIGGER_SOFTWARE_EXIT: u16 = 11004;
+const MBO_DEPTH_REQUEST: u16 = 11010;
+const MBO_DEPTH_REJECT: u16 = 11011;
+const MBO_ORDER_BATCH: u16 = 11012;
+const MBO_DEPTH_REQUEST_SIZE: usize = 16;
+const MBO_DEPTH_REJECT_SIZE: usize = 104;
+const MBO_ORDER_BATCH_HEADER_SIZE: usize = 24;
+const MBO_MAX_BATCH_FRAME_SIZE: usize = 60_000;
+const MBO_FLAG_SNAPSHOT: u8 = 0x01;
+const MBO_FLAG_FIRST: u8 = 0x02;
+const MBO_FLAG_FINAL: u8 = 0x04;
 
 const ENCODING_MESSAGE_SIZE: usize = 16;
 const MIN_LOGON_REQUEST_SIZE: usize = 148;
@@ -458,6 +468,14 @@ pub async fn handle_connection_with_all_services(
                             let responses = pump_request(handle_market_depth_request(
                                 &frame.bytes,
                                 &instrument,
+                                market_commands.as_ref(),
+                            ), &mut reader, &mut frames, &mut pending_frames, &mut writer, &mut heartbeat, &mut peer_silence, peer_timeout).await??;
+                            for response in responses {
+                                writer.write_all(&response).await?;
+                            }
+                        } else if frame.message_type == MBO_DEPTH_REQUEST {
+                            let responses = pump_request(handle_mbo_depth_request(
+                                &frame.bytes,
                                 market_commands.as_ref(),
                             ), &mut reader, &mut frames, &mut pending_frames, &mut writer, &mut heartbeat, &mut peer_silence, peer_timeout).await??;
                             for response in responses {
@@ -1420,6 +1438,7 @@ fn logon_response(
     message[247] = u8::from(market_data_supported); // MarketDepthIsSupported
     message[248] = 0; // Multiple sequential historical requests are supported per connection.
     message[252] = u8::from(market_data_supported); // MarketDataSupported
+    message[253] = u8::from(market_data_supported); // Accelerando MBO depth extension supported
     message[237] = u8::from(trading_supported); // TradingIsSupported
     message[239] = u8::from(trading_supported); // OrderCancelReplaceSupported
     message
@@ -2064,7 +2083,8 @@ fn market_event_symbol_id(event: &MarketEvent) -> Option<u32> {
         | MarketEvent::LastTrade { symbol_id, .. }
         | MarketEvent::BestBidAsk { symbol_id, .. }
         | MarketEvent::DepthUpdate { symbol_id, .. }
-        | MarketEvent::DepthSnapshotLevel { symbol_id, .. } => Some(*symbol_id),
+        | MarketEvent::DepthSnapshotLevel { symbol_id, .. }
+        | MarketEvent::MboBatch { symbol_id, .. } => Some(*symbol_id),
         MarketEvent::FeedStatus { .. } | MarketEvent::FeedError(_) => None,
     }
 }
@@ -2277,6 +2297,72 @@ async fn handle_market_depth_request(
             symbol_id,
             "Unknown RequestAction",
         )]),
+    }
+}
+
+async fn handle_mbo_depth_request(
+    bytes: &[u8],
+    commands: Option<&mpsc::Sender<MarketCommand>>,
+) -> Result<Vec<Vec<u8>>, SessionError> {
+    if bytes.len() < MBO_DEPTH_REQUEST_SIZE {
+        return Err(SessionError::Protocol(format!(
+            "MBO_DEPTH_REQUEST is {} bytes; expected at least {MBO_DEPTH_REQUEST_SIZE}",
+            bytes.len()
+        )));
+    }
+    let action = read_i32(bytes, 4);
+    let symbol_id = read_u32(bytes, 8);
+    let Some(commands) = commands else {
+        return Ok(vec![mbo_depth_reject(
+            symbol_id,
+            "Rithmic market depth is unavailable",
+        )]);
+    };
+    match action {
+        SUBSCRIBE => {
+            let (response, result) = oneshot::channel();
+            commands
+                .send(MarketCommand::SubscribeMbo {
+                    symbol_id,
+                    response,
+                })
+                .await
+                .map_err(|_| {
+                    SessionError::Protocol("Rithmic market-depth worker stopped".to_owned())
+                })?;
+            match result.await {
+                Ok(Ok(orders)) => Ok(encode_mbo_frames(
+                    symbol_id,
+                    &orders,
+                    now_microseconds(),
+                    true,
+                )),
+                Ok(Err(error)) => Ok(vec![mbo_depth_reject(symbol_id, &error)]),
+                Err(_) => Err(SessionError::Protocol(
+                    "Rithmic market-depth worker dropped its response".to_owned(),
+                )),
+            }
+        }
+        UNSUBSCRIBE => {
+            let (response, result) = oneshot::channel();
+            commands
+                .send(MarketCommand::UnsubscribeMbo {
+                    symbol_id,
+                    response,
+                })
+                .await
+                .map_err(|_| {
+                    SessionError::Protocol("Rithmic market-depth worker stopped".to_owned())
+                })?;
+            match result.await {
+                Ok(Ok(())) => Ok(Vec::new()),
+                Ok(Err(error)) => Ok(vec![mbo_depth_reject(symbol_id, &error)]),
+                Err(_) => Err(SessionError::Protocol(
+                    "Rithmic market-depth worker dropped its response".to_owned(),
+                )),
+            }
+        }
+        _ => Ok(vec![mbo_depth_reject(symbol_id, "Unknown RequestAction")]),
     }
 }
 
@@ -2880,6 +2966,99 @@ fn market_data_reject(symbol_id: u32, reason: &str) -> Vec<u8> {
     message
 }
 
+fn mbo_depth_reject(symbol_id: u32, reason: &str) -> Vec<u8> {
+    let mut message = vec![0_u8; MBO_DEPTH_REJECT_SIZE];
+    put_u16(&mut message, 0, MBO_DEPTH_REJECT_SIZE as u16);
+    put_u16(&mut message, 2, MBO_DEPTH_REJECT);
+    put_u32(&mut message, 4, symbol_id);
+    put_fixed_string(&mut message[8..104], reason);
+    message
+}
+
+fn mbo_action_byte(action: UpdateAction) -> u8 {
+    match action {
+        UpdateAction::New => 1,
+        UpdateAction::Change => 2,
+        UpdateAction::Delete => 3,
+    }
+}
+
+fn encode_mbo_frames(
+    symbol_id: u32,
+    orders: &[OrderUpdate],
+    datetime_us: i64,
+    is_snapshot: bool,
+) -> Vec<Vec<u8>> {
+    if orders.is_empty() {
+        let mut frame = vec![0_u8; MBO_ORDER_BATCH_HEADER_SIZE];
+        put_u16(&mut frame, 0, MBO_ORDER_BATCH_HEADER_SIZE as u16);
+        put_u16(&mut frame, 2, MBO_ORDER_BATCH);
+        put_u32(&mut frame, 4, symbol_id);
+        put_i64(&mut frame, 8, datetime_us);
+        frame[16] = MBO_FLAG_FINAL
+            | if is_snapshot {
+                MBO_FLAG_SNAPSHOT | MBO_FLAG_FIRST
+            } else {
+                0
+            };
+        return vec![frame];
+    }
+
+    let mut frames = Vec::new();
+    let mut current = vec![0_u8; MBO_ORDER_BATCH_HEADER_SIZE];
+    let mut count = 0_u16;
+    let mut is_first = true;
+
+    let finalize = |frame: &mut Vec<u8>, count: u16, first: bool, final_chunk: bool| {
+        let size = frame.len() as u16;
+        put_u16(frame, 0, size);
+        put_u16(frame, 2, MBO_ORDER_BATCH);
+        put_u32(frame, 4, symbol_id);
+        put_i64(frame, 8, datetime_us);
+        let mut flags = 0_u8;
+        if is_snapshot {
+            flags |= MBO_FLAG_SNAPSHOT;
+            if first {
+                flags |= MBO_FLAG_FIRST;
+            }
+        }
+        if final_chunk {
+            flags |= MBO_FLAG_FINAL;
+        }
+        frame[16] = flags;
+        put_u16(frame, 18, count);
+    };
+
+    for order in orders {
+        let id_bytes = order.order_id.as_bytes();
+        let id_len = id_bytes.len().min(u16::MAX as usize - 64);
+        let entry_len = 28 + id_len;
+        if count > 0
+            && (current.len() + entry_len > MBO_MAX_BATCH_FRAME_SIZE || count == u16::MAX)
+        {
+            finalize(&mut current, count, is_first, false);
+            frames.push(current);
+            current = vec![0_u8; MBO_ORDER_BATCH_HEADER_SIZE];
+            count = 0;
+            is_first = false;
+        }
+        let start = current.len();
+        current.resize(start + entry_len, 0);
+        current[start] = mbo_action_byte(order.action);
+        current[start + 1] = order.side.dtc_value();
+        put_u16(&mut current, start + 2, id_len as u16);
+        put_f64(&mut current, start + 4, order.price);
+        put_f64(&mut current, start + 12, f64::from(order.quantity));
+        put_u64(&mut current, start + 20, order.priority);
+        current[start + 28..start + 28 + id_len].copy_from_slice(&id_bytes[..id_len]);
+        count += 1;
+    }
+
+    finalize(&mut current, count, is_first, true);
+    frames.push(current);
+    frames
+}
+
 fn market_depth_reject(symbol_id: u32, reason: &str) -> Vec<u8> {
     let mut message = vec![0_u8; MARKET_DEPTH_REJECT_SIZE];
     put_u16(&mut message, 0, MARKET_DEPTH_REJECT_SIZE as u16);
@@ -3074,6 +3253,15 @@ fn encode_market_event(event: MarketEvent) -> Vec<u8> {
             is_first,
             is_last,
         } => encode_depth_snapshot_level(symbol_id, &level, datetime_us, is_first, is_last),
+        MarketEvent::MboBatch {
+            symbol_id,
+            orders,
+            datetime_us,
+            is_snapshot,
+        } => encode_mbo_frames(symbol_id, &orders, datetime_us, is_snapshot)
+            .into_iter()
+            .flatten()
+            .collect(),
         MarketEvent::FeedError(_) => Vec::new(),
     }
 }
@@ -3139,6 +3327,10 @@ fn put_u32(target: &mut [u8], offset: usize, value: u32) {
 }
 
 fn put_i64(target: &mut [u8], offset: usize, value: i64) {
+    target[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(target: &mut [u8], offset: usize, value: u64) {
     target[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -4226,7 +4418,9 @@ mod tests {
                 | MarketCommand::Snapshot { .. }
                 | MarketCommand::DepthSnapshot { .. }
                 | MarketCommand::SearchCatalog { .. }
-                | MarketCommand::ResolveCatalogInstrument { .. } => panic!("unexpected command"),
+                | MarketCommand::ResolveCatalogInstrument { .. }
+                | MarketCommand::SubscribeMbo { .. }
+                | MarketCommand::UnsubscribeMbo { .. } => panic!("unexpected command"),
             }
         });
 
@@ -4379,6 +4573,132 @@ mod tests {
         assert_eq!(update[36], 1);
         assert_eq!(update[37], 4);
         assert_eq!(update[38], 1);
+
+        client.shutdown().await.unwrap();
+        worker.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_session_serves_mbo_snapshot_and_updates() {
+        use crate::order_book::{LevelUpdateType, Side};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (commands_tx, mut commands_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = mpsc::channel(4);
+        let market = MarketDataClient::new(commands_tx, events_rx);
+        let instrument = Instrument::es("ESU6", "CME").unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection_with_market(stream, instrument, Some(market))
+                .await
+                .unwrap();
+        });
+        let worker = tokio::spawn(async move {
+            match commands_rx.recv().await.unwrap() {
+                MarketCommand::SubscribeDepth { symbol_id, response, .. } => {
+                    response
+                        .send(Ok(vec![DepthLevel {
+                            side: Side::Bid,
+                            price: 6500.0,
+                            quantity: 15.0,
+                            num_orders: 2,
+                            level: 1,
+                        }]))
+                        .unwrap();
+                    assert_eq!(symbol_id, 11);
+                }
+                _ => panic!("expected SubscribeDepth"),
+            }
+            match commands_rx.recv().await.unwrap() {
+                MarketCommand::SubscribeMbo { symbol_id, response } => {
+                    assert_eq!(symbol_id, 11);
+                    response
+                        .send(Ok(vec![
+                            OrderUpdate {
+                                action: UpdateAction::New,
+                                order_id: "ord-1".into(),
+                                side: Side::Bid,
+                                price: 6500.0,
+                                quantity: 10,
+                                priority: 1,
+                            },
+                            OrderUpdate {
+                                action: UpdateAction::New,
+                                order_id: "ord-2".into(),
+                                side: Side::Bid,
+                                price: 6500.0,
+                                quantity: 5,
+                                priority: 2,
+                            },
+                        ]))
+                        .unwrap();
+                    events_tx
+                        .send(MarketEvent::MboBatch {
+                            symbol_id,
+                            orders: vec![OrderUpdate {
+                                action: UpdateAction::Delete,
+                                order_id: "ord-2".into(),
+                                side: Side::Bid,
+                                price: 6500.0,
+                                quantity: 5,
+                                priority: 2,
+                            }],
+                            datetime_us: 1_800_000_000_123_000,
+                            is_snapshot: false,
+                        })
+                        .await
+                        .unwrap();
+                    let _ = LevelUpdateType::Update;
+                }
+                _ => panic!("expected SubscribeMbo"),
+            }
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&encoding_request(0)).await.unwrap();
+        read_wire_message(&mut client).await;
+        client.write_all(&logon_request(30)).await.unwrap();
+        let logon = read_wire_message(&mut client).await;
+        assert_eq!(logon[253], 1, "MBO capability must be advertised");
+        client
+            .write_all(&market_depth_request(11, 1400))
+            .await
+            .unwrap();
+        let _snap = read_wire_message(&mut client).await;
+
+        let mut mbo_req = vec![0_u8; MBO_DEPTH_REQUEST_SIZE];
+        put_u16(&mut mbo_req, 0, MBO_DEPTH_REQUEST_SIZE as u16);
+        put_u16(&mut mbo_req, 2, MBO_DEPTH_REQUEST);
+        put_i32(&mut mbo_req, 4, SUBSCRIBE);
+        put_u32(&mut mbo_req, 8, 11);
+        client.write_all(&mbo_req).await.unwrap();
+
+        let mbo_snap = read_wire_message(&mut client).await;
+        assert_eq!(
+            u16::from_le_bytes(mbo_snap[2..4].try_into().unwrap()),
+            MBO_ORDER_BATCH
+        );
+        assert_eq!(
+            mbo_snap[16],
+            MBO_FLAG_SNAPSHOT | MBO_FLAG_FIRST | MBO_FLAG_FINAL
+        );
+        assert_eq!(
+            u16::from_le_bytes(mbo_snap[18..20].try_into().unwrap()),
+            2
+        );
+
+        let mbo_upd = read_wire_message(&mut client).await;
+        assert_eq!(
+            u16::from_le_bytes(mbo_upd[2..4].try_into().unwrap()),
+            MBO_ORDER_BATCH
+        );
+        assert_eq!(mbo_upd[16], MBO_FLAG_FINAL);
+        assert_eq!(
+            u16::from_le_bytes(mbo_upd[18..20].try_into().unwrap()),
+            1
+        );
 
         client.shutdown().await.unwrap();
         worker.await.unwrap();

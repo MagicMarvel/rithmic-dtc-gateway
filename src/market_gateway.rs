@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     market_data::MarketSnapshot,
-    order_book::{DepthLevel, LevelUpdate},
+    order_book::{DepthLevel, LevelUpdate, OrderUpdate},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +115,12 @@ pub enum MarketEvent {
         is_first: bool,
         is_last: bool,
     },
+    MboBatch {
+        symbol_id: u32,
+        orders: Vec<OrderUpdate>,
+        datetime_us: i64,
+        is_snapshot: bool,
+    },
     FeedError(String),
 }
 
@@ -185,6 +191,14 @@ pub enum MarketCommand {
         response: oneshot::Sender<Result<Vec<DepthLevel>, String>>,
     },
     UnsubscribeDepth {
+        symbol_id: u32,
+        response: oneshot::Sender<Result<(), String>>,
+    },
+    SubscribeMbo {
+        symbol_id: u32,
+        response: oneshot::Sender<Result<Vec<OrderUpdate>, String>>,
+    },
+    UnsubscribeMbo {
         symbol_id: u32,
         response: oneshot::Sender<Result<(), String>>,
     },
