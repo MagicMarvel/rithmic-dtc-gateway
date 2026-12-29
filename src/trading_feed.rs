@@ -256,7 +256,7 @@ impl RithmicTradingFeed {
                     TradingCommand::Positions(_) | TradingCommand::Balances(_) => {
                         pnl_ready.load(Ordering::Acquire)
                     }
-                    TradingCommand::Protect(..) | TradingCommand::PrepareExit(..) | TradingCommand::Exit(..) => {
+                    TradingCommand::Protect(..) | TradingCommand::PairProtection(..) | TradingCommand::PrepareExit(..) | TradingCommand::Exit(..) => {
                         pnl_ready.load(Ordering::Acquire) && order_ready.load(Ordering::Acquire)
                     }
                     _ => order_ready.load(Ordering::Acquire),
@@ -851,6 +851,7 @@ fn reject_command(command: TradingCommand, reason: &str) {
         TradingCommand::Balances(response) => {
             let _ = response.send(Err(reason));
         }
+        TradingCommand::PairProtection(_, _, _, response) => { let _ = response.send(Err(reason)); }
         TradingCommand::PrepareExit(_, response) => {
             let _ = response.send(Err(reason));
         }
@@ -967,6 +968,45 @@ async fn handle_command(
             };
             let _ = response.send(result);
         }
+        TradingCommand::PairProtection(request, id, first, response) => {
+            let result = async {
+                let position = &request.position;
+                let entry = handles.get(&position.account).ok_or("Unknown trade account")?;
+                check_position_state(position, orders, positions, pending_actions).await?;
+                let original = orders.get(&id).ok_or("Original protection not found; check broker orders")?;
+                validate_pair(&request, original, max_quantity)?;
+                if orders.values().any(|o| o.server_order_id != id && order_matches_position(o, position)
+                    && !is_terminal(o.order_status)) {
+                    return Err("Other working orders prevent OCO conversion".to_owned());
+                }
+                if first {
+                    // Fail locally before canceling if either leg cannot be built.
+                    let _ = build_protection_oco(position, validate_quantity(position.quantity.abs(), max_quantity)?,
+                        request.take_profit.ok_or("Missing TP")?, request.stop_loss.ok_or("Missing SL")?, safety_cancel_secs)?;
+                    if response.is_closed() || original.order_status != 4
+                        || original.remaining_quantity != position.quantity.abs() {
+                        return Err("Original protection is not working".to_owned());
+                    }
+                    cancel_order(&entry.handle, &entry.account, orders, CancelOrderRequest {
+                        account_id: position.account.clone(),
+                        server_order_id: id,
+                        client_order_id: original.client_order_id.clone(),
+                    }).await.map_err(|e| format!("Check original protection: {e}"))?;
+                    return Ok(false);
+                }
+                match original.order_status {
+                    4 | 6 => Ok(false),
+                    8 if matches!(original.update_reason, 3 | 6) => {
+                        protect_position(request, handles, orders, positions, pending_actions,
+                            max_quantity, safety_cancel_secs).await
+                            .map_err(|e| format!("Original canceled; verify broker protection now: {e}"))?;
+                        Ok(true)
+                    }
+                    _ => Err("Original order changed or filled; verify position and protection".into()),
+                }
+            }.await;
+            let _ = response.send(result);
+        }
         TradingCommand::Protect(request, response) => {
             let result = protect_position(request, handles, orders, positions, pending_actions,
                 max_quantity, safety_cancel_secs).await;
@@ -1047,6 +1087,47 @@ fn require_no_working_orders(request: &PositionAction, orders: &HashMap<String, 
     Ok(())
 }
 
+fn build_protection_oco(
+    position: &PositionAction, quantity: i32, tp: f64, sl: f64, safety_cancel_secs: Option<i32>,
+) -> Result<RithmicOcoOrder, String> {
+    let long = position.quantity > 0.0;
+    let leg = |tag: &str, kind| RithmicOcoOrderLeg::new()
+        .symbol(&position.symbol).exchange(&position.exchange).quantity(quantity)
+        .transaction_type(if long { OrderSide::Sell } else { OrderSide::Buy })
+        .price_type(kind).duration(TimeInForce::Day)
+        .manual_or_auto(ManualOrAutoEntry::Manual)
+        .user_tag(format!("{tag}{}", position.client_id));
+    let mut order = RithmicOcoOrder::new()
+        .leg(leg("ATP", OrderType::Limit).price(tp))
+        .leg(leg("ASL", OrderType::StopMarket).trigger_price(sl));
+    if let Some(seconds) = safety_cancel_secs {
+        order = order.cancel_after_secs(seconds);
+    }
+    order.build().map_err(|error| error.to_string())
+}
+
+fn validate_pair(request: &ProtectPosition, original: &TradingOrder, max_quantity: i32) -> Result<(), String> {
+    let position = &request.position;
+    validate_quantity(position.quantity.abs(), max_quantity)?;
+    let tp = validate_price(request.take_profit.ok_or("Missing TP")?, "TP", request.tick_size)?;
+    let sl = validate_price(request.stop_loss.ok_or("Missing SL")?, "SL", request.tick_size)?;
+    let long = position.quantity > 0.0;
+    let original_price = match (original.client_order_id.get(..3), original.order_type) {
+        (Some("STP"), 2) => tp,
+        (Some("SSL"), 3) => sl,
+        _ => return Err("Expected a standalone protection order".into()),
+    };
+    if !order_matches_position(original, position) || original.buy_sell != (if long { 2 } else { 1 })
+        || original.quantity != position.quantity.abs() || original.filled_quantity != 0.0
+        || original.price1 != original_price || !request.reference.is_finite()
+        || !(if long { sl < request.reference && request.reference < tp }
+            else { tp < request.reference && request.reference < sl })
+    {
+        return Err("Protection or position changed; verify prices and quantity".into());
+    }
+    Ok(())
+}
+
 async fn protect_position(
     request: ProtectPosition,
     handles: &HashMap<String, AccountOrderHandle>,
@@ -1099,19 +1180,7 @@ async fn protect_position(
         }
         (None, None) => return Err("A protection price is required".into()),
     };
-    let leg = |tag: &str, kind| RithmicOcoOrderLeg::new()
-        .symbol(&position.symbol).exchange(&position.exchange).quantity(quantity)
-        .transaction_type(if long { OrderSide::Sell } else { OrderSide::Buy })
-        .price_type(kind).duration(TimeInForce::Day)
-        .manual_or_auto(ManualOrAutoEntry::Manual)
-        .user_tag(format!("{tag}{}", position.client_id));
-    let mut order = RithmicOcoOrder::new()
-        .leg(leg("ATP", OrderType::Limit).price(tp))
-        .leg(leg("ASL", OrderType::StopMarket).trigger_price(sl));
-    if let Some(seconds) = safety_cancel_secs {
-        order = order.cancel_after_secs(seconds);
-    }
-    let order = order.build().map_err(|error| error.to_string())?;
+    let order = build_protection_oco(position, quantity, tp, sl, safety_cancel_secs)?;
     pending.insert(key.clone(), PendingPositionAction::Protect {
         tags: vec![format!("ATP{}", position.client_id), format!("ASL{}", position.client_id)],
     });
@@ -1933,6 +2002,47 @@ mod tests {
                 "ordinary request error".to_owned()
             ))
         ));
+    }
+
+    #[test]
+    fn validate_standalone_before_cancelling_for_oco() {
+        let mut notification = RithmicOrderNotification::default();
+        notification.basket_id = Some("original".into());
+        let mut order = map_rithmic_order(notification).unwrap();
+        order.account_id = "paper".into();
+        order.symbol = "ESH7".into();
+        order.exchange = "CME".into();
+        order.quantity = 2.0;
+        let mut request = ProtectPosition {
+            position: PositionAction {
+                account: "paper".into(), symbol: "ESH7".into(), exchange: "CME".into(),
+                client_id: "test".into(), quantity: 2.0,
+            },
+            take_profit: Some(7020.0), stop_loss: Some(7016.0), reference: 7018.0, tick_size: 0.25,
+        };
+        for (tag, kind, price) in [("SSL1", 3, 7016.0), ("STP1", 2, 7020.0)] {
+            order.client_order_id = tag.into();
+            order.order_type = kind;
+            order.price1 = price;
+            order.buy_sell = 2;
+            assert!(validate_pair(&request, &order, 2).is_ok());
+            order.filled_quantity = 1.0;
+            assert!(validate_pair(&request, &order, 2).is_err());
+            order.filled_quantity = 0.0;
+            order.buy_sell = 1;
+            assert!(validate_pair(&request, &order, 2).is_err());
+        }
+        request.position.quantity = -2.0;
+        request.take_profit = Some(7016.0);
+        request.stop_loss = Some(7020.0);
+        order.price1 = 7016.0;
+        assert!(validate_pair(&request, &order, 2).is_ok());
+        assert!(validate_pair(&request, &order, 1).is_err());
+        request.stop_loss = Some(7020.12);
+        assert!(validate_pair(&request, &order, 2).is_err());
+        request.stop_loss = Some(7020.0);
+        order.account_id = "other".into();
+        assert!(validate_pair(&request, &order, 2).is_err());
     }
 
     #[test]

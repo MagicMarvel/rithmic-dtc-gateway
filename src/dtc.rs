@@ -79,12 +79,13 @@ pub const ACCOUNT_BALANCE_REQUEST: u16 = 601;
 pub const ACCOUNT_BALANCE_REJECT: u16 = 602;
 
 // Accelerando position-management extension, negotiated through LogonResponse.Integer_1.
-const POSITION_ACTION_VERSION: i32 = 0x4143_5002;
+const POSITION_ACTION_VERSION: i32 = 0x4143_5003;
 const MARKET_EXIT_CAPABILITY: i32 = 0x10;
 const PROTECT_POSITION: u16 = 11001;
 const EXIT_POSITION: u16 = 11002;
 const POSITION_ACTION_RESULT: u16 = 11003;
 const TRIGGER_SOFTWARE_EXIT: u16 = 11004;
+const PAIR_PROTECTION: u16 = 11005;
 const MBO_DEPTH_REQUEST: u16 = 11010;
 const MBO_DEPTH_REJECT: u16 = 11011;
 const MBO_ORDER_BATCH: u16 = 11012;
@@ -1469,6 +1470,7 @@ fn is_trading_message(message_type: u16) -> bool {
             | PROTECT_POSITION
             | EXIT_POSITION
             | TRIGGER_SOFTWARE_EXIT
+            | PAIR_PROTECTION
             | CANCEL_ORDER
             | CANCEL_REPLACE_ORDER
             | OPEN_ORDERS_REQUEST
@@ -1486,8 +1488,8 @@ async fn handle_trading_request(
     catalog: Option<&mpsc::Sender<MarketCommand>>,
     commands: Option<&mpsc::Sender<TradingCommand>>,
 ) -> Result<Vec<Vec<u8>>, SessionError> {
-    if matches!(message_type, PROTECT_POSITION | EXIT_POSITION | TRIGGER_SOFTWARE_EXIT) {
-        let size = if message_type == TRIGGER_SOFTWARE_EXIT { 212 } else { 180 };
+    if matches!(message_type, PROTECT_POSITION | EXIT_POSITION | TRIGGER_SOFTWARE_EXIT | PAIR_PROTECTION) {
+        let size = if matches!(message_type, TRIGGER_SOFTWARE_EXIT | PAIR_PROTECTION) { 212 } else { 180 };
         require_size(bytes, size, "Accelerando position action")?;
         let result = match commands {
             Some(commands) => position_action(message_type, bytes, instrument, catalog, commands).await,
@@ -1499,7 +1501,7 @@ async fn handle_trading_request(
         reply[4..12].copy_from_slice(&bytes[124..132]);
         reply[12] = u8::from(result.is_ok());
         let notice = match result {
-            Ok(()) if message_type == PROTECT_POSITION => "Protection submitted to Rithmic".into(),
+            Ok(()) if matches!(message_type, PROTECT_POSITION | PAIR_PROTECTION) => "Protection submitted to Rithmic".into(),
             Ok(()) => "Exit submitted to Rithmic".into(),
             Err(error) => error,
         };
@@ -1890,6 +1892,32 @@ async fn position_action(
     let position = PositionAction {
         account, client_id, quantity, symbol: resolved.symbol, exchange: resolved.exchange,
     };
+    if message_type == PAIR_PROTECTION {
+        let id = read_fixed_string(&bytes[180..212]).map_err(|error| error.to_string())?;
+        if id.is_empty() { return Err("Missing original protection ID".into()); }
+        let request = ProtectPosition {
+            position,
+            take_profit: optional_protection_level(read_f64(bytes, 156)),
+            stop_loss: optional_protection_level(read_f64(bytes, 164)),
+            reference: read_f64(bytes, 172),
+            tick_size: f64::from(resolved.min_price_increment),
+        };
+        let mut first = true;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (tx, rx) = oneshot::channel();
+            commands.send(TradingCommand::PairProtection(request.clone(), id.clone(), first, tx))
+                .await.map_err(|_| "Check protection: trading worker stopped".to_owned())?;
+            if rx.await.map_err(|_| "Check protection: trading worker stopped".to_owned())?? {
+                return Ok(());
+            }
+            first = false;
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Cancel not confirmed. Check broker orders; no OCO submitted".into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
     if message_type != PROTECT_POSITION {
         let sibling = if message_type == TRIGGER_SOFTWARE_EXIT {
             let id = read_fixed_string(&bytes[180..212]).map_err(|error| error.to_string())?;
@@ -3551,6 +3579,16 @@ mod tests {
             assert_eq!((protection.take_profit, protection.stop_loss, protection.tick_size), (None, Some(7016.0), 0.25));
             let _ = result.send(Ok(()));
 
+            for expected in [true, false] {
+                let Some(TradingCommand::PairProtection(pair, basket, first, result)) = incoming.recv().await else {
+                    panic!("expected native OCO conversion");
+                };
+                assert_eq!(basket, "working-leg");
+                assert_eq!(first, expected);
+                assert_eq!((pair.take_profit, pair.stop_loss), (Some(7020.0), Some(7016.0)));
+                let _ = result.send(Ok(!first));
+            }
+
             let Some(TradingCommand::PrepareExit(position, result)) = incoming.recv().await else {
                 panic!("expected to confirm the position and inspect working orders");
             };
@@ -3588,7 +3626,8 @@ mod tests {
         client.write_all(&logon_request(30)).await.unwrap();
         let logon = read_wire_message(&mut client).await;
         assert_eq!(read_i32(&logon, 172) & !MARKET_EXIT_CAPABILITY, POSITION_ACTION_VERSION);
-        for (kind, size) in [(PROTECT_POSITION, 180), (TRIGGER_SOFTWARE_EXIT, 212)] {
+        for (kind, size) in [(PROTECT_POSITION, 180), (PAIR_PROTECTION, 212), (TRIGGER_SOFTWARE_EXIT, 212)] {
+            if kind == PAIR_PROTECTION { put_f64(&mut request, 156, 7020.0); }
             put_u16(&mut request, 0, size as u16);
             put_u16(&mut request, 2, kind);
             client.write_all(&request[..size]).await.unwrap();

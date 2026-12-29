@@ -541,6 +541,7 @@ pub enum TradingCommand {
     Modify(ModifyOrderRequest, oneshot::Sender<Result<(), String>>),
     Cancel(CancelOrderRequest, oneshot::Sender<Result<(), String>>),
     Protect(ProtectPosition, oneshot::Sender<Result<(), String>>),
+    PairProtection(ProtectPosition, String, bool, oneshot::Sender<Result<bool, String>>),
     PrepareExit(PositionAction, oneshot::Sender<Result<Vec<TradingOrder>, String>>),
     Exit(PositionAction, oneshot::Sender<Result<(), String>>),
 }
