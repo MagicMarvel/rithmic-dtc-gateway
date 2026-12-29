@@ -92,7 +92,7 @@ impl RithmicTradingFeed {
         let order_ready = Arc::new(AtomicBool::new(true));
         let pnl_ready = Arc::new(AtomicBool::new(true));
         let event_tx = events.clone();
-        let positions = Arc::new(RwLock::new(HashMap::<String, TradingPosition>::new()));
+        let positions = Arc::new(RwLock::new(PositionBook::default()));
         let balances = Arc::new(RwLock::new(HashMap::<String, AccountBalance>::new()));
         let pnl_accounts = Arc::new(RwLock::new(discovered_accounts));
         let positions_for_orders = Arc::clone(&positions);
@@ -159,6 +159,15 @@ impl RithmicTradingFeed {
                     "{disconnect_reason}; rejecting order requests while reconnecting"
                 )));
                 active.abort_and_shutdown().await;
+                // Preserve evidence across reconnects, including partial OCO acknowledgments.
+                for ((account, symbol, exchange), action) in &mut pending_actions {
+                    if let PendingPositionAction::Protect { tags } = action {
+                        tags.retain(|tag| !orders.values().any(|order| {
+                            order.account_id == *account && order.symbol == *symbol
+                                && order.exchange == *exchange && order.client_order_id == *tag
+                        }));
+                    }
+                }
                 orders.clear();
                 while let Ok(command) = command_rx.try_recv() {
                     reject_command(command, "Rithmic Order Plant is reconnecting");
@@ -215,7 +224,7 @@ impl RithmicTradingFeed {
                     "{disconnect_reason}; PnL snapshots unavailable while reconnecting"
                 )));
                 active.abort_and_shutdown().await;
-                positions.write().await.clear();
+                positions.write().await.open.clear();
                 balances.write().await.clear();
                 loop {
                     let accounts_snapshot = pnl_accounts.read().await.clone();
@@ -692,7 +701,7 @@ fn apply_mapped_order(
 async fn apply_pnl_response(
     response: rithmic_rs::RithmicResponse,
     account: &RithmicAccount,
-    positions: &Arc<RwLock<HashMap<String, TradingPosition>>>,
+    positions: &Arc<RwLock<PositionBook>>,
     balances: &Arc<RwLock<HashMap<String, AccountBalance>>>,
     events: &broadcast::Sender<TradingEvent>,
 ) -> Option<String> {
@@ -709,15 +718,7 @@ async fn apply_pnl_response(
                 if position.account_id.is_empty() {
                     position.account_id = account.account_id.clone();
                 }
-                let key = format!(
-                    "{}.{}.{}",
-                    position.account_id, position.symbol, position.exchange
-                );
-                if position.quantity == 0.0 {
-                    positions.write().await.remove(&key);
-                } else {
-                    positions.write().await.insert(key, position.clone());
-                }
+                positions.write().await.update(&position);
                 let _ = events.send(TradingEvent::Position(position));
             }
         }
@@ -872,7 +873,7 @@ async fn handle_command(
     used_client_order_ids: &mut HashSet<String>,
     symbol_ticks: &mut HashMap<String, f64>,
     pending_actions: &mut HashMap<(String, String, String), PendingPositionAction>,
-    positions: &Arc<RwLock<HashMap<String, TradingPosition>>>,
+    positions: &Arc<RwLock<PositionBook>>,
     balances: &Arc<RwLock<HashMap<String, AccountBalance>>>,
     max_quantity: i32,
     allow_market_orders: bool,
@@ -914,7 +915,7 @@ async fn handle_command(
             });
         }
         TradingCommand::Positions(response) => {
-            let _ = response.send(Ok(positions.read().await.values().cloned().collect()));
+            let _ = response.send(Ok(positions.read().await.open.values().cloned().collect()));
         }
         TradingCommand::Balances(response) => {
             let list: Vec<AccountBalance> = balances.read().await.values().cloned().collect();
@@ -975,7 +976,7 @@ async fn handle_command(
                 check_position_state(position, orders, positions, pending_actions).await?;
                 let original = orders.get(&id).ok_or("Original protection not found; check broker orders")?;
                 validate_pair(&request, original, max_quantity)?;
-                if orders.values().any(|o| o.server_order_id != id && order_matches_position(o, position)
+                if orders.values().any(|o| o.server_order_id != id && blocks_protection(o, position)
                     && !is_terminal(o.order_status)) {
                     return Err("Other working orders prevent OCO conversion".to_owned());
                 }
@@ -1034,9 +1035,35 @@ async fn handle_command(
     }
 }
 
+type ContractKey = (String, String, String);
+
+#[derive(Default)]
+struct PositionBook {
+    open: HashMap<ContractKey, TradingPosition>,
+    changes: HashMap<ContractKey, tokio::sync::watch::Sender<f64>>,
+}
+
+impl PositionBook {
+    fn update(&mut self, position: &TradingPosition) {
+        let key = (position.account_id.clone(), position.symbol.clone(), position.exchange.clone());
+        if let Some(sender) = self.changes.get(&key) {
+            sender.send_if_modified(|quantity| {
+                let changed = *quantity != position.quantity;
+                *quantity = position.quantity;
+                changed
+            });
+        }
+        if position.quantity == 0.0 {
+            self.open.remove(&key);
+        } else {
+            self.open.insert(key, position.clone());
+        }
+    }
+}
+
 enum PendingPositionAction {
     Protect { tags: Vec<String> },
-    Exit { quantity: f64 },
+    Exit { changes: tokio::sync::watch::Receiver<f64> },
 }
 
 fn position_action_key(position: &PositionAction) -> (String, String, String) {
@@ -1051,10 +1078,10 @@ fn order_matches_position(order: &TradingOrder, position: &PositionAction) -> bo
 async fn check_position_state(
     request: &PositionAction,
     orders: &HashMap<String, TradingOrder>,
-    positions: &RwLock<HashMap<String, TradingPosition>>,
+    positions: &RwLock<PositionBook>,
     pending: &mut HashMap<(String, String, String), PendingPositionAction>,
 ) -> Result<(), String> {
-    let quantity = positions.read().await.values().find(|position| {
+    let quantity = positions.read().await.open.values().find(|position| {
         position.account_id == request.account && position.symbol == request.symbol
             && position.exchange == request.exchange
     }).map_or(0.0, |position| position.quantity);
@@ -1067,7 +1094,7 @@ async fn check_position_state(
                     order_matches_position(order, request) && order.client_order_id == *tag
                 }))
             }
-            PendingPositionAction::Exit { quantity: original_quantity } => quantity != *original_quantity,
+            PendingPositionAction::Exit { changes } => changes.has_changed().unwrap_or(false),
         };
         if !observed {
             return Err("A position action is still awaiting confirmation".into());
@@ -1078,6 +1105,12 @@ async fn check_position_state(
         return Err("Position changed before the request could be sent".into());
     }
     Ok(())
+}
+
+fn blocks_protection(order: &TradingOrder, position: &PositionAction) -> bool {
+    let entry_side = if position.quantity > 0.0 { 1 } else { 2 };
+    order_matches_position(order, position) && !is_terminal(order.order_status)
+        && (order.buy_sell != entry_side || matches!(order.client_order_id.get(..3), Some("ATP" | "STP" | "ASL" | "SSL")))
 }
 
 fn require_no_working_orders(request: &PositionAction, orders: &HashMap<String, TradingOrder>) -> Result<(), String> {
@@ -1132,7 +1165,7 @@ async fn protect_position(
     request: ProtectPosition,
     handles: &HashMap<String, AccountOrderHandle>,
     orders: &HashMap<String, TradingOrder>,
-    positions: &RwLock<HashMap<String, TradingPosition>>,
+    positions: &RwLock<PositionBook>,
     pending: &mut HashMap<(String, String, String), PendingPositionAction>,
     max_quantity: i32,
     safety_cancel_secs: Option<i32>,
@@ -1150,7 +1183,9 @@ async fn protect_position(
         return Err("Protection price must be on the closing side of the reference price".into());
     }
     check_position_state(position, orders, positions, pending).await?;
-    require_no_working_orders(position, orders)?;
+    if orders.values().any(|order| blocks_protection(order, position)) {
+        return Err("Conflicting exit orders remain on this contract".into());
+    }
     let key = position_action_key(position);
     let (tp, sl) = match (tp, sl) {
         (Some(tp), Some(sl)) => (tp, sl),
@@ -1204,7 +1239,7 @@ async fn exit_position(
     position: PositionAction,
     handles: &HashMap<String, AccountOrderHandle>,
     orders: &HashMap<String, TradingOrder>,
-    positions: &RwLock<HashMap<String, TradingPosition>>,
+    positions: &RwLock<PositionBook>,
     pending: &mut HashMap<(String, String, String), PendingPositionAction>,
     allow_market_orders: bool,
 ) -> Result<(), String> {
@@ -1217,7 +1252,16 @@ async fn exit_position(
     let exit = RithmicExitPosition::new().symbol(&position.symbol).exchange(&position.exchange)
         .manual_or_auto(ManualOrAutoEntry::Manual).build().map_err(|error| error.to_string())?;
     let key = position_action_key(&position);
-    pending.insert(key.clone(), PendingPositionAction::Exit { quantity: position.quantity });
+    let changes = {
+        let mut book = positions.write().await;
+        if book.open.get(&key).map(|p| p.quantity) != Some(position.quantity) {
+            return Err("Position changed before exit".into());
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(position.quantity);
+        book.changes.insert(key.clone(), sender);
+        receiver
+    };
+    pending.insert(key.clone(), PendingPositionAction::Exit { changes });
     let result = tokio::time::timeout(Duration::from_secs(10), handle.exit_position(exit)).await;
     let responses = position_action_responses(result, pending, &key)?;
     if responses.iter().filter_map(|response| response.error.as_ref()).any(definitely_rejected) {
@@ -1832,6 +1876,34 @@ fn first_number(values: &[Option<&str>]) -> f64 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn exit_observes_flat_then_reopen_but_ignores_unchanged_quantity() {
+        let request = PositionAction {
+            account: "paper".into(), symbol: "ES".into(), exchange: "CME".into(),
+            quantity: -1.0, client_id: "exit".into(),
+        };
+        let mut position = TradingPosition {
+            account_id: request.account.clone(), symbol: request.symbol.clone(),
+            exchange: request.exchange.clone(), quantity: -1.0,
+            average_price: 100.0, open_profit_loss: 0.0,
+        };
+        let key = position_action_key(&request);
+        let mut book = PositionBook::default();
+        let (sender, changes) = tokio::sync::watch::channel(-1.0);
+        book.changes.insert(key.clone(), sender);
+        let mut pending = HashMap::from([(key, PendingPositionAction::Exit { changes })]);
+        book.update(&position);
+        let positions = RwLock::new(book);
+        let orders = HashMap::new();
+        assert!(check_position_state(&request, &orders, &positions, &mut pending).await.is_err());
+        position.quantity = 0.0;
+        positions.write().await.update(&position);
+        position.quantity = -1.0;
+        positions.write().await.update(&position);
+        check_position_state(&request, &orders, &positions, &mut pending).await.unwrap();
+        assert!(pending.is_empty());
+    }
+
     fn new_request(order_type: i32, price1: f64, price2: f64) -> NewOrderRequest {
         NewOrderRequest {
             symbol: "ESU6".to_owned(),
@@ -2020,6 +2092,15 @@ mod tests {
             },
             take_profit: Some(7020.0), stop_loss: Some(7016.0), reference: 7018.0, tick_size: 0.25,
         };
+        order.order_status = 4;
+        for (quantity, side) in [(2.0, 1), (-2.0, 2)] {
+            request.position.quantity = quantity;
+            order.buy_sell = side;
+            assert!(!blocks_protection(&order, &request.position));
+            order.buy_sell = 3 - side;
+            assert!(blocks_protection(&order, &request.position));
+        }
+        request.position.quantity = 2.0;
         for (tag, kind, price) in [("SSL1", 3, 7016.0), ("STP1", 2, 7020.0)] {
             order.client_order_id = tag.into();
             order.order_type = kind;
