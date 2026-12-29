@@ -684,6 +684,10 @@ fn apply_mapped_order(
     if !order.server_order_id.is_empty() {
         if let Some(existing) = orders.get(&order.server_order_id) {
             merge_order(existing, &mut order);
+            // A delayed open snapshot must not resurrect a completed basket.
+            if is_terminal(existing.order_status) && !is_terminal(order.order_status) {
+                return;
+            }
         }
         // Retain terminal status for subsequent cancel/replace rejections.
         // Open-order snapshots below still exclude terminal orders.
@@ -782,6 +786,52 @@ impl ResponseError for rithmic_rs::RithmicResponse {
     }
 }
 
+// Isolate the query from the working-order cache. ShowOrders has no end marker.
+async fn broker_orders(
+    handle: &rithmic_rs::RithmicOrderPlantHandle, account: &str, basket: &str,
+) -> Result<Vec<TradingOrder>, String> {
+    let mut stream = handle.subscription_receiver.resubscribe();
+    checked_response(handle.show_orders().await, "open orders").map_err(|e| e.to_string())?;
+    // History replays old submissions through the shared live subscription.
+    // Filter by basket locally and never request history on this session.
+    let mut replies = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while replies.len() < 10000 {
+        match tokio::time::timeout_at(deadline, stream.recv()).await {
+            Ok(Ok(reply)) => replies.push(reply),
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => break,
+        }
+    }
+    if replies.len() >= 10000 {
+        return Err("Order stream too busy for a reliable snapshot".into());
+    }
+    let mut rows = Vec::new();
+    for reply in replies {
+        if let Some(error) = reply.error {
+            return Err(error.to_string());
+        }
+        let order = match reply.message {
+            RithmicMessage::RithmicOrderNotification(n) => {
+                let detail = format!("status={:?} completion={:?} notify={:?} time={:?}",
+                    n.status, n.completion_reason, n.notify_type, n.ssboe);
+                map_rithmic_order(n).map(|mut row| { row.info_text = detail; row })
+            }
+            RithmicMessage::ExchangeOrderNotification(n) => {
+                let detail = format!("status={:?} notify={:?} time={:?}", n.status, n.notify_type, n.ssboe);
+                map_exchange_order(n).map(|mut row| { row.info_text = detail; row })
+            }
+            _ => None,
+        };
+        if let Some(order) = order {
+            if order.account_id == account && (basket.is_empty() || order.server_order_id == basket) {
+                rows.push(order);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 async fn fill_history(
     handle: &rithmic_rs::RithmicOrderPlantHandle, account: &str, start: i64,
 ) -> Result<Vec<TradingFill>, String> {
@@ -837,7 +887,7 @@ fn reject_command(command: TradingCommand, reason: &str) {
         TradingCommand::Accounts(response) => {
             let _ = response.send(Err(reason));
         }
-        TradingCommand::OpenOrders(response) => {
+        TradingCommand::OpenOrders(response) | TradingCommand::BrokerOrders(_, _, response) => {
             let _ = response.send(Err(reason));
         }
         TradingCommand::FillHistory(_, _, response) => {
@@ -891,6 +941,19 @@ async fn handle_command(
                 .collect();
             accounts.sort_by(|left, right| left.account_id.cmp(&right.account_id));
             let _ = response.send(Ok(accounts));
+        }
+        TradingCommand::BrokerOrders(account, basket, response) => {
+            if let Some(entry) = handles.get(&account) {
+                let handle = Arc::clone(&entry.handle);
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(Duration::from_secs(12),
+                        broker_orders(&handle, &account, &basket)).await
+                        .unwrap_or_else(|_| Err("Broker query timed out".into()));
+                    let _ = response.send(result);
+                });
+            } else {
+                let _ = response.send(Err("Specify a connected account".into()));
+            }
         }
         TradingCommand::OpenOrders(response) => {
             let _ = response.send(Ok(orders
@@ -1779,6 +1842,8 @@ fn exchange_status_reason(
     remaining: i32,
 ) -> (i32, i32) {
     match order.notify_type {
+        // Reconnect snapshots use Exchange STATUS rather than Rithmic notify 18.
+        Some(1) if order.status.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("trigger pending")) => (4, 2),
         Some(2) => (4, 7),
         Some(3) => (8, 6),
         Some(5) if remaining > 0 => (10, 5),
@@ -1991,6 +2056,23 @@ mod tests {
     }
 
     #[test]
+    fn exchange_stop_snapshot_is_working_and_cancel_still_wins() {
+        let mut n = ExchangeOrderNotification::default();
+        n.basket_id = Some("snapshot-stop".into());
+        n.notify_type = Some(1);
+        n.is_snapshot = Some(true);
+        n.status = Some("trigger pending".into());
+        n.price_type = Some(4);
+        n.trigger_price = Some(7478.0);
+        n.quantity = Some(1);
+        n.total_unfilled_size = Some(1);
+        let row = map_exchange_order(n.clone()).unwrap();
+        assert_eq!((row.order_status, row.order_type, row.price1, row.remaining_quantity), (4, 3, 7478.0, 1.0));
+        n.notify_type = Some(3);
+        assert_eq!(map_exchange_order(n).unwrap().order_status, 8);
+    }
+
+    #[test]
     fn trigger_pending_stop_is_a_working_open_order_in_dtc() {
         let mut notification = RithmicOrderNotification::default();
         notification.basket_id = Some("working-stop".to_owned());
@@ -2159,6 +2241,11 @@ mod tests {
             is_snapshot: true,
         };
         apply_mapped_order(order, &mut orders, &mut used_ids, &events);
+        assert_eq!(orders["filled-basket"].order_status, 7);
+        let mut late = orders["filled-basket"].clone();
+        late.order_status = 4;
+        late.is_snapshot = true;
+        apply_mapped_order(late, &mut orders, &mut used_ids, &events);
         assert_eq!(orders["filled-basket"].order_status, 7);
         assert!(used_ids.contains("old-client-id"));
         assert!(matches!(

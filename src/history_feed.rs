@@ -550,6 +550,8 @@ async fn load_history(
         if let Some(error) = response.error {
             return Err(LoadHistoryError::rithmic(error));
         }
+        // Replay fields identify aggressors. DTC bar volumes identify
+        // the resting side, so buyers contribute to ask volume.
         match response.message {
             RithmicMessage::ResponseTickBarReplay(bar) if request.tick_bar_length > 1 => {
                 let (Some(open), Some(high), Some(low), Some(close)) = (
@@ -573,8 +575,8 @@ async fn load_history(
                     close,
                     volume: bar.volume.unwrap_or_default() as f64,
                     num_trades: bar.num_trades.unwrap_or_default().min(u32::MAX as u64) as u32,
-                    bid_volume: bar.bid_volume.unwrap_or_default() as f64,
-                    ask_volume: bar.ask_volume.unwrap_or_default() as f64,
+                    bid_volume: bar.ask_volume.unwrap_or_default() as f64,
+                    ask_volume: bar.bid_volume.unwrap_or_default() as f64,
                 });
             }
             RithmicMessage::ResponseTickBarReplay(tick) if request.record_interval == 0 => {
@@ -595,11 +597,7 @@ async fn load_history(
                 let Some(seconds) = seconds else { continue };
                 let bid_volume = tick.bid_volume.unwrap_or_default() as f64;
                 let ask_volume = tick.ask_volume.unwrap_or_default() as f64;
-                let at_bid_or_ask = match (bid_volume > 0.0, ask_volume > 0.0) {
-                    (true, false) => 1,
-                    (false, true) => 2,
-                    _ => 0,
-                };
+                let at_bid_or_ask = replay_tick_side(bid_volume, ask_volume);
                 records.push(HistoricalRecord::Tick {
                     datetime_us: i64::from(seconds) * 1_000_000
                         + i64::from(micros.unwrap_or_default().clamp(0, 999_999)),
@@ -627,8 +625,8 @@ async fn load_history(
                     close,
                     volume: bar.volume.unwrap_or_default() as f64,
                     num_trades: bar.num_trades.unwrap_or_default().min(u32::MAX as u64) as u32,
-                    bid_volume: bar.bid_volume.unwrap_or_default() as f64,
-                    ask_volume: bar.ask_volume.unwrap_or_default() as f64,
+                    bid_volume: bar.ask_volume.unwrap_or_default() as f64,
+                    ask_volume: bar.bid_volume.unwrap_or_default() as f64,
                 });
             }
             _ => {}
@@ -653,9 +651,27 @@ fn time_bar_request(interval: i32) -> Result<(TimeBarType, i32), String> {
     }
 }
 
+// ESH7 replay matched against live aggressors: bid_volume counts buyers
+// lifting the ask, while ask_volume counts sellers hitting the bid.
+fn replay_tick_side(bid_volume: f64, ask_volume: f64) -> u16 {
+    match (bid_volume > 0.0, ask_volume > 0.0) {
+        (true, false) => 2,
+        (false, true) => 1,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_tick_side_matches_live_dtc_encoding() {
+        assert_eq!(replay_tick_side(1.0, 0.0), 2);
+        assert_eq!(replay_tick_side(0.0, 1.0), 1);
+        assert_eq!(replay_tick_side(0.0, 0.0), 0);
+        assert_eq!(replay_tick_side(1.0, 1.0), 0);
+    }
 
     #[test]
     fn max_days_caps_explicit_start_without_expanding_a_narrower_range() {

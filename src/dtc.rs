@@ -81,6 +81,7 @@ pub const ACCOUNT_BALANCE_REJECT: u16 = 602;
 // Accelerando position-management extension, negotiated through LogonResponse.Integer_1.
 const POSITION_ACTION_VERSION: i32 = 0x4143_5003;
 const MARKET_EXIT_CAPABILITY: i32 = 0x10;
+const BROKER_ORDERS_REQUEST: u16 = 11006;
 const PROTECT_POSITION: u16 = 11001;
 const EXIT_POSITION: u16 = 11002;
 const POSITION_ACTION_RESULT: u16 = 11003;
@@ -1473,6 +1474,7 @@ fn is_trading_message(message_type: u16) -> bool {
             | PAIR_PROTECTION
             | CANCEL_ORDER
             | CANCEL_REPLACE_ORDER
+            | BROKER_ORDERS_REQUEST
             | OPEN_ORDERS_REQUEST
             | HISTORICAL_ORDER_FILLS_REQUEST
             | CURRENT_POSITIONS_REQUEST
@@ -1584,7 +1586,7 @@ async fn handle_trading_request(
                 ]),
             }
         }
-        OPEN_ORDERS_REQUEST => {
+        BROKER_ORDERS_REQUEST | OPEN_ORDERS_REQUEST => {
             require_size(bytes, OPEN_ORDERS_REQUEST_SIZE, "OPEN_ORDERS_REQUEST")?;
             let request_id = read_i32(bytes, 4);
             let request_all = read_i32(bytes, 8) != 0;
@@ -1592,7 +1594,11 @@ async fn handle_trading_request(
             let requested_account = read_fixed_string(&bytes[44..76])?;
             let (tx, rx) = oneshot::channel();
             commands
-                .send(TradingCommand::OpenOrders(tx))
+                .send(if message_type == BROKER_ORDERS_REQUEST {
+                    TradingCommand::BrokerOrders(requested_account.clone(), requested_server_order_id.clone(), tx)
+                } else {
+                    TradingCommand::OpenOrders(tx)
+                })
                 .await
                 .map_err(|_| trading_stopped())?;
             match rx.await.map_err(|_| trading_stopped())? {
@@ -2008,7 +2014,7 @@ fn trading_stopped() -> SessionError {
 
 fn rejection_type(message_type: u16) -> u16 {
     match message_type {
-        OPEN_ORDERS_REQUEST => OPEN_ORDERS_REJECT,
+        BROKER_ORDERS_REQUEST | OPEN_ORDERS_REQUEST => OPEN_ORDERS_REJECT,
         HISTORICAL_ORDER_FILLS_REQUEST => HISTORICAL_ORDER_FILLS_REJECT,
         CURRENT_POSITIONS_REQUEST => CURRENT_POSITIONS_REJECT,
         ACCOUNT_BALANCE_REQUEST | TRADE_ACCOUNTS_REQUEST => ACCOUNT_BALANCE_REJECT,
@@ -4222,6 +4228,14 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             }
             match commands_rx.recv().await.unwrap() {
+                TradingCommand::BrokerOrders(account, basket, response) => {
+                    assert_eq!(account, "paper-account");
+                    assert_eq!(basket, "basket-paper");
+                    response.send(Ok(vec![])).unwrap();
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+            match commands_rx.recv().await.unwrap() {
                 TradingCommand::OpenOrders(response) => response.send(Ok(orders)).unwrap(),
                 other => panic!("unexpected command: {other:?}"),
             }
@@ -4288,6 +4302,14 @@ mod tests {
             read_fixed_string(&account_order[128..160]).unwrap(),
             "basket-paper"
         );
+
+        // The broker can report no rows even though the cache has a matching order.
+        let mut refresh = open_orders_request(97, false, "basket-paper", "paper-account");
+        put_u16(&mut refresh, 2, BROKER_ORDERS_REQUEST);
+        client.write_all(&refresh).await.unwrap();
+        let reply = read_wire_message(&mut client).await;
+        assert_eq!(read_i32(&reply, 4), 97);
+        assert_eq!(reply[520], 1);
 
         client
             .write_all(&open_orders_request(

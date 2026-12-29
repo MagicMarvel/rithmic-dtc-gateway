@@ -530,6 +530,7 @@ pub struct ProtectPosition {
 pub enum TradingCommand {
     Accounts(oneshot::Sender<Result<Vec<TradeAccount>, String>>),
     FillHistory(String, i64, oneshot::Sender<Result<Vec<TradingFill>, String>>),
+    BrokerOrders(String, String, oneshot::Sender<Result<Vec<TradingOrder>, String>>),
     OpenOrders(oneshot::Sender<Result<Vec<TradingOrder>, String>>),
     OrderState(
         String,
